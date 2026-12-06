@@ -304,3 +304,9 @@ Every 10 s the log (`BepInEx\LogOutput.log`) writes:
 - `src/Layer/frame_timing.h`, `gpu_timing.cpp`: the frame breakdown on the render thread and the GPU
   (Direct3D 11 timestamp queries).
 - `vendor/BepInEx_5.4.23.5`: the mod loader that `-Install` copies into the game.
+
+## License
+
+The plugin and the OpenXR layer are under the [MIT License](LICENSE). `vendor/BepInEx_5.4.23.5` is
+[BepInEx](https://github.com/BepInEx/BepInEx) (LGPL-2.1) with HarmonyX, MonoMod and Mono.Cecil (MIT),
+included unchanged under their own licenses.
