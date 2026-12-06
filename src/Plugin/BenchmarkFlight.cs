@@ -8,8 +8,9 @@ namespace LiftoffStereo3D
     /// <summary>
     /// Diagnostics: flies the flight camera along a fixed loop (a circle around where it was when the
     /// benchmark started, a few metres above the ground, one lap every 10 s) so performance can be
-    /// measured the same way every time without anyone flying. Each 10 s status window covers exactly
-    /// one lap. The drone itself stays where it is.
+    /// measured the same way every time without anyone flying. A lap lasts as long as a status window,
+    /// so each window covers one whole lap, starting wherever the camera happens to be on the loop.
+    /// The drone itself stays where it is.
     /// </summary>
     internal static class BenchmarkFlight
     {
@@ -23,6 +24,8 @@ namespace LiftoffStereo3D
         private static Vector3 center;
         private static float startTime;
         private static Camera flightCamera;
+
+        public static bool Running => running;
 
         public static void Install()
         {

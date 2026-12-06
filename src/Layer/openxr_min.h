@@ -12,14 +12,27 @@
 typedef int32_t XrResult;
 typedef uint64_t XrVersion;
 typedef int64_t XrTime;
+typedef int64_t XrDuration;
+typedef uint32_t XrBool32;
 typedef uint64_t XrFlags64;
+typedef uint64_t XrSystemId;
 typedef XrFlags64 XrCompositionLayerFlags;
 typedef XrFlags64 XrViewStateFlags;
+typedef XrFlags64 XrSessionCreateFlags;
+typedef XrFlags64 XrSwapchainCreateFlags;
+typedef XrFlags64 XrSwapchainUsageFlags;
+
+// Direct3D 11 objects are only passed around as pointers here (XR_KHR_D3D11_enable).
+struct ID3D11Device;
+struct ID3D11Texture2D;
 
 typedef struct XrInstance_T* XrInstance;
 typedef struct XrSession_T* XrSession;
 typedef struct XrSpace_T* XrSpace;
 typedef struct XrSwapchain_T* XrSwapchain;
+
+#define XR_NULL_HANDLE nullptr
+#define XR_INFINITE_DURATION 0x7fffffffffffffffLL
 
 #define XR_SUCCESS 0
 #define XR_ERROR_VALIDATION_FAILURE (-1)
@@ -37,11 +50,20 @@ typedef enum XrStructureType {
     XR_TYPE_UNKNOWN = 0,
     XR_TYPE_VIEW_LOCATE_INFO = 6,
     XR_TYPE_VIEW = 7,
+    XR_TYPE_SESSION_CREATE_INFO = 8,
+    XR_TYPE_SWAPCHAIN_CREATE_INFO = 9,
     XR_TYPE_VIEW_STATE = 11,
     XR_TYPE_FRAME_END_INFO = 12,
+    XR_TYPE_FRAME_WAIT_INFO = 33,
     XR_TYPE_COMPOSITION_LAYER_PROJECTION = 35,
     XR_TYPE_COMPOSITION_LAYER_QUAD = 36,
+    XR_TYPE_FRAME_STATE = 44,
     XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW = 48,
+    XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO = 55,
+    XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO = 56,
+    XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO = 57,
+    XR_TYPE_GRAPHICS_BINDING_D3D11_KHR = 1000027000,
+    XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR = 1000027001,
     XR_STRUCTURE_TYPE_MAX_ENUM = 0x7FFFFFFF
 } XrStructureType;
 
@@ -64,6 +86,13 @@ typedef enum XrEnvironmentBlendMode {
 
 #define XR_VIEW_STATE_ORIENTATION_VALID_BIT 0x00000001ULL
 #define XR_VIEW_STATE_POSITION_VALID_BIT 0x00000002ULL
+#define XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT 0x00000001ULL
+#define XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT 0x00000010ULL
+
+typedef struct XrBaseInStructure {
+    XrStructureType type;
+    const struct XrBaseInStructure* next;
+} XrBaseInStructure;
 
 typedef struct XrVector3f { float x, y, z; } XrVector3f;
 typedef struct XrQuaternionf { float x, y, z, w; } XrQuaternionf;
@@ -145,14 +174,98 @@ typedef struct XrView {
     XrFovf fov;
 } XrView;
 
+typedef struct XrFrameWaitInfo {
+    XrStructureType type;
+    const void* next;
+} XrFrameWaitInfo;
+
+typedef struct XrFrameState {
+    XrStructureType type;
+    void* next;
+    XrTime predictedDisplayTime;
+    XrDuration predictedDisplayPeriod;
+    XrBool32 shouldRender;
+} XrFrameState;
+
+typedef struct XrSwapchainImageWaitInfo {
+    XrStructureType type;
+    const void* next;
+    XrDuration timeout;
+} XrSwapchainImageWaitInfo;
+
+typedef struct XrSessionCreateInfo {
+    XrStructureType type;
+    const void* next;
+    XrSessionCreateFlags createFlags;
+    XrSystemId systemId;
+} XrSessionCreateInfo;
+
+typedef struct XrGraphicsBindingD3D11KHR {
+    XrStructureType type;
+    const void* next;
+    ID3D11Device* device;
+} XrGraphicsBindingD3D11KHR;
+
+typedef struct XrSwapchainCreateInfo {
+    XrStructureType type;
+    const void* next;
+    XrSwapchainCreateFlags createFlags;
+    XrSwapchainUsageFlags usageFlags;
+    int64_t format;
+    uint32_t sampleCount;
+    uint32_t width;
+    uint32_t height;
+    uint32_t faceCount;
+    uint32_t arraySize;
+    uint32_t mipCount;
+} XrSwapchainCreateInfo;
+
+typedef struct XrSwapchainImageBaseHeader {
+    XrStructureType type;
+    void* next;
+} XrSwapchainImageBaseHeader;
+
+typedef struct XrSwapchainImageD3D11KHR {
+    XrStructureType type;
+    void* next;
+    ID3D11Texture2D* texture;
+} XrSwapchainImageD3D11KHR;
+
+typedef struct XrSwapchainImageAcquireInfo {
+    XrStructureType type;
+    const void* next;
+} XrSwapchainImageAcquireInfo;
+
+typedef struct XrSwapchainImageReleaseInfo {
+    XrStructureType type;
+    const void* next;
+} XrSwapchainImageReleaseInfo;
+
 struct XrInstanceCreateInfo;  // passed through untouched
 
 typedef void(XRAPI_PTR* PFN_xrVoidFunction)(void);
 typedef XrResult(XRAPI_PTR* PFN_xrGetInstanceProcAddr)(XrInstance instance, const char* name, PFN_xrVoidFunction* function);
 typedef XrResult(XRAPI_PTR* PFN_xrEndFrame)(XrSession session, const XrFrameEndInfo* frameEndInfo);
+typedef XrResult(XRAPI_PTR* PFN_xrWaitFrame)(XrSession session, const XrFrameWaitInfo* frameWaitInfo,
+                                             XrFrameState* frameState);
+typedef XrResult(XRAPI_PTR* PFN_xrWaitSwapchainImage)(XrSwapchain swapchain, const XrSwapchainImageWaitInfo* waitInfo);
 typedef XrResult(XRAPI_PTR* PFN_xrLocateViews)(XrSession session, const XrViewLocateInfo* viewLocateInfo,
                                                XrViewState* viewState, uint32_t viewCapacityInput,
                                                uint32_t* viewCountOutput, XrView* views);
+typedef XrResult(XRAPI_PTR* PFN_xrCreateSession)(XrInstance instance, const XrSessionCreateInfo* createInfo,
+                                                 XrSession* session);
+typedef XrResult(XRAPI_PTR* PFN_xrDestroySession)(XrSession session);
+typedef XrResult(XRAPI_PTR* PFN_xrCreateSwapchain)(XrSession session, const XrSwapchainCreateInfo* createInfo,
+                                                   XrSwapchain* swapchain);
+typedef XrResult(XRAPI_PTR* PFN_xrDestroySwapchain)(XrSwapchain swapchain);
+typedef XrResult(XRAPI_PTR* PFN_xrEnumerateSwapchainImages)(XrSwapchain swapchain, uint32_t imageCapacityInput,
+                                                            uint32_t* imageCountOutput,
+                                                            XrSwapchainImageBaseHeader* images);
+typedef XrResult(XRAPI_PTR* PFN_xrAcquireSwapchainImage)(XrSwapchain swapchain,
+                                                         const XrSwapchainImageAcquireInfo* acquireInfo,
+                                                         uint32_t* index);
+typedef XrResult(XRAPI_PTR* PFN_xrReleaseSwapchainImage)(XrSwapchain swapchain,
+                                                         const XrSwapchainImageReleaseInfo* releaseInfo);
 
 // ---- loader_interfaces.h ----
 
@@ -221,4 +334,13 @@ static_assert(offsetof(XrCompositionLayerQuad, subImage) == 40, "XrCompositionLa
 static_assert(sizeof(XrCompositionLayerProjectionView) == 96, "XrCompositionLayerProjectionView layout");
 static_assert(sizeof(XrFrameEndInfo) == 40, "XrFrameEndInfo layout");
 static_assert(sizeof(XrView) == 64, "XrView layout");
+static_assert(sizeof(XrFrameWaitInfo) == 16, "XrFrameWaitInfo layout");
+static_assert(sizeof(XrFrameState) == 40, "XrFrameState layout");
+static_assert(offsetof(XrFrameState, predictedDisplayPeriod) == 24, "XrFrameState layout");
+static_assert(sizeof(XrSwapchainImageWaitInfo) == 24, "XrSwapchainImageWaitInfo layout");
+static_assert(sizeof(XrSessionCreateInfo) == 32, "XrSessionCreateInfo layout");
+static_assert(sizeof(XrGraphicsBindingD3D11KHR) == 24, "XrGraphicsBindingD3D11KHR layout");
+static_assert(sizeof(XrSwapchainCreateInfo) == 64, "XrSwapchainCreateInfo layout");
+static_assert(offsetof(XrSwapchainCreateInfo, format) == 32, "XrSwapchainCreateInfo layout");
+static_assert(sizeof(XrSwapchainImageD3D11KHR) == 24, "XrSwapchainImageD3D11KHR layout");
 static_assert(offsetof(XrApiLayerCreateInfo, nextInfo) == 536, "XrApiLayerCreateInfo layout");

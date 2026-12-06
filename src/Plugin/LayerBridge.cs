@@ -22,13 +22,17 @@ namespace LiftoffStereo3D
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate IntPtr GetRenderEventFuncFn();
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int GetStatusFn(byte[] buffer, int capacity);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void GetCountersFn(out ulong framesSeen, out ulong framesSplit, out ulong projectionFallbacks, out ulong framesEmpty);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void GetStatsFn(ref LayerStats stats, int size);
 
         private static IsActiveFn isActive;
         private static SetOptionsFn setOptions;
         private static GetMeasuredIpdFn getMeasuredIpd;
         private static GetStatusFn getStatus;
         private static GetCountersFn getCounters;
+        private static GetStatsFn getStats;
         private static readonly byte[] statusBuffer = new byte[512];
+        private static readonly int statsSize = Marshal.SizeOf(typeof(LayerStats));
+        private static LayerStats stats;
 
         public static bool Loaded { get; private set; }
         public static string LoadError { get; private set; } = "not loaded";
@@ -38,6 +42,11 @@ namespace LiftoffStereo3D
 
         [DllImport("kernel32", CharSet = CharSet.Ansi, ExactSpelling = true, SetLastError = true)]
         private static extern IntPtr GetProcAddress(IntPtr module, string name);
+
+        // The layer timestamps its render thread with this clock. Stopwatch can't stand in for it:
+        // Unity's Mono rescales it to 100 ns ticks.
+        [DllImport("kernel32")]
+        private static extern bool QueryPerformanceCounter(out long count);
 
         /// <summary>
         /// Loads the layer DLL and points the OpenXR loader inside the game's goggles plugin at it.
@@ -68,6 +77,8 @@ namespace LiftoffStereo3D
                 RenderEventFunc = Bind<GetRenderEventFuncFn>(module, "LS3D_GetRenderEventFunc")();
                 getStatus = Bind<GetStatusFn>(module, "LS3D_GetStatus");
                 getCounters = Bind<GetCountersFn>(module, "LS3D_GetCounters");
+                getStats = Bind<GetStatsFn>(module, "LS3D_GetStats");
+                RenderEventAndDataFunc = Bind<GetRenderEventFuncFn>(module, "LS3D_GetRenderEventAndDataFunc")();
             }
             catch (Exception e)
             {
@@ -107,13 +118,47 @@ namespace LiftoffStereo3D
         /// <summary>True once the game's OpenXR instance was created through the layer.</summary>
         public static bool Active => Loaded && isActive() != 0;
 
-        // Render events understood by RenderEventFunc. Queue one before each frame the game plugin
-        // submits: the layer splits frames marked stereo and passes the others through.
+        // Render events understood by RenderEventFunc. Queue one before a frame the game plugin
+        // submits whenever the layout changes: the layer splits stereo frames and passes the others through.
         public const int EventNextFrameMono = 0x4C533300;
         public const int EventNextFrameStereo = 0x4C533301;
+        public const int EventNextFrameStereoWide = 0x4C533302;
+        public const int EventNextFrameEyeSwapchains = 0x4C533304;
+
+        public static int EventFor(FrameKind kind)
+        {
+            switch (kind)
+            {
+                case FrameKind.Stereo: return EventNextFrameStereo;
+                case FrameKind.StereoWide: return EventNextFrameStereoWide;
+                case FrameKind.EyeSwapchains: return EventNextFrameEyeSwapchains;
+                default: return EventNextFrameMono;
+            }
+        }
 
         /// <summary>Unity render event callback of the layer (for CommandBuffer.IssuePluginEvent).</summary>
         public static IntPtr RenderEventFunc { get; private set; }
+
+        // Events for RenderEventAndDataFunc with an eye's ID3D11Texture2D* as data: the layer copies
+        // it into that eye's own swapchain. Queue both before a frame marked EyeSwapchains.
+        public const int EventCopyLeftEye = 0x4C533320;
+        public const int EventCopyRightEye = 0x4C533321;
+
+        // Timing events understood by RenderEventAndDataFunc, each with Timestamp() as data: the
+        // layer measures the eye pass and the submit on the render thread, and how far it lags.
+        public const int EventEyesBegin = 0x4C533310;
+        public const int EventEyesEnd = 0x4C533311;
+        public const int EventSubmit = 0x4C533312;
+
+        /// <summary>Unity render event callback with data (for CommandBuffer.IssuePluginEventAndData).</summary>
+        public static IntPtr RenderEventAndDataFunc { get; private set; }
+
+        /// <summary>The main thread's QueryPerformanceCounter value, as the data of a timing event.</summary>
+        public static IntPtr Timestamp()
+        {
+            QueryPerformanceCounter(out long count);
+            return new IntPtr(count);
+        }
 
         public static void SetOptions(StereoLayerMode mode, float screenSeparation, bool autoIpd)
         {
@@ -138,6 +183,61 @@ namespace LiftoffStereo3D
             framesSeen = framesSplit = projectionFallbacks = framesEmpty = 0;
             if (Loaded) getCounters(out framesSeen, out framesSplit, out projectionFallbacks, out framesEmpty);
         }
+
+        /// <summary>Reads the layer's frame pacing statistics into Stats. Cheap: no allocation.</summary>
+        public static void RefreshStats()
+        {
+            if (!Loaded) return;
+            var fresh = new LayerStats();  // a local, so the native side writes to the stack, not a static field
+            getStats(ref fresh, statsSize);
+            stats = fresh;
+        }
+
+        /// <summary>The statistics as of the last RefreshStats (cumulative since the layer loaded).</summary>
+        public static LayerStats Stats => stats;
+
+        /// <summary>The headset's frame period in seconds, from OpenXR's xrWaitFrame; 0 until known.</summary>
+        public static double DisplayPeriod => stats.displayPeriodMs / 1000.0;
+
+        /// <summary>Whether the layer can show eye images from its own swapchains (as of the last RefreshStats).</summary>
+        public static EyeSwapchainState EyeSwapchains => Loaded ? (EyeSwapchainState)stats.eyeSwapchainState : EyeSwapchainState.NoSession;
+    }
+
+    /// <summary>How a frame handed to the game plugin is laid out; the layer is told with a render event.</summary>
+    internal enum FrameKind
+    {
+        /// <summary>The game's own 2D frame.</summary>
+        Mono,
+        /// <summary>Side by side in a screen-sized frame, each eye squeezed to half width.</summary>
+        Stereo,
+        /// <summary>Side by side, each half a full eye image (twice one eye's width).</summary>
+        StereoWide,
+        /// <summary>The eyes go to the layer's own swapchains; the game plugin gets the left eye's image.</summary>
+        EyeSwapchains,
+    }
+
+    /// <summary>Mirror of the layer's EyeSwapchainState (LS3D_Stats.eyeSwapchainState).</summary>
+    internal enum EyeSwapchainState
+    {
+        NoSession = 0,
+        Ready = 1,
+        NotDirect3D11 = 2,
+        Failed = 3,
+    }
+
+    /// <summary>Mirror of LS3D_Stats in layer_stats.h; all counts and times are cumulative.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct LayerStats
+    {
+        public int size;
+        public double displayPeriodMs;
+        public ulong waitFrames, missedFrames, submits, endFrames;
+        public double blockedWaitImageMs, blockedEndFrameMs, rtEyesMs, rtEyesToSubmitMs, rtLagMs;
+        public ulong rtFrames;
+        public double rtFrameMs;
+        public ulong unsubmitted;
+        public ulong eyeSwapchainFrames, eyeSwapchainFallbacks;
+        public int eyeSwapchainState, eyeSwapchainWidth, eyeSwapchainHeight, eyeSwapchainFormat;
     }
 
     internal enum StereoLayerMode

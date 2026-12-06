@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Text;
 using HarmonyLib;
 using TMPro;
@@ -9,8 +10,9 @@ namespace LiftoffStereo3D
 {
     /// <summary>
     /// Adds a "Stereoscopic 3D" toggle to Options > XR goggles, directly below the screen
-    /// position slider, by cloning the game's own XR goggles toggle row. It sits in the panel
-    /// the game shows only while the headset shows the game.
+    /// position slider, by cloning the game's own XR goggles toggle row, then the 3D Effect
+    /// Strength, XR Resolution and XR Aspect sliders below it, cloned from the screen position
+    /// slider. They sit in the panel the game shows only while the headset shows the game.
     /// </summary>
     [HarmonyPatch(typeof(XRGogglesOptionsMenu))]
     internal static class XrMenuToggle
@@ -23,11 +25,31 @@ namespace LiftoffStereo3D
         public const string SliderTooltip = "How strong the depth looks. 100% places the eye cameras at a human eye distance; " +
                                             "higher values exaggerate depth, lower values flatten it.";
 
+        public const string ResolutionLabel = "XR Resolution";
+        public const string ResolutionTooltip = "Size of each eye's image in the headset. Monitor: the game window's size, each eye squeezed to half its width. " +
+                                                "Other sizes set the game window to one eye's size while the goggles show the game, and put it back afterwards. " +
+                                                "Larger is sharper and costs more GPU time.";
+
+        public const string AspectLabel = "XR Aspect";
+        public const string AspectTooltip = "Shape of each eye's image, and of the screen in the headset, with an XR Resolution.";
+
         private static Toggle toggle;
         private static GameObject sliderRow;
         private static Slider strengthSlider;
         private static SliderDiscreteNumber strengthLabel;
+        private static GameObject resolutionRow, aspectRow;
+        private static Slider resolutionSlider, aspectSlider;
+        private static Text resolutionText, aspectText;
+        private static int shownHeight = -1;
+        private static string shownAspect;
+        private static bool resolutionTextPlaced, aspectTextPlaced;
         private static bool dumpedHierarchy;
+
+        // Controller/keyboard navigation: the game's slider above the toggle, what came after it, and
+        // whether the menu links its rows explicitly. Our rows are relinked whenever one shows or hides.
+        private static Selectable navAbove, navBelow;
+        private static bool explicitNavigation, belowLinksUp;
+        private static readonly List<Selectable> navChain = new List<Selectable>();
 
         [HarmonyPostfix]
         [HarmonyPatch("Awake")]
@@ -55,20 +77,58 @@ namespace LiftoffStereo3D
         public static void Sync()
         {
             if (toggle != null) toggle.SetIsOnWithoutNotify(Plugin.StereoEnabled.Value);
-            if (sliderRow != null)
-            {
-                bool show = Plugin.StereoEnabled.Value;
-                if (sliderRow.activeSelf != show)
-                {
-                    sliderRow.SetActive(show);
-                    if (sliderRow.transform.parent is RectTransform parent) LayoutRebuilder.MarkLayoutForRebuild(parent);
-                }
-            }
+            bool relink = SetShown(sliderRow, Plugin.StereoEnabled.Value);
+            relink |= SetShown(aspectRow, Plugin.XrResolutionHeight.Value > 0);
+            if (relink) RelinkNavigation();
             if (strengthSlider != null && !Mathf.Approximately(strengthSlider.value, Plugin.EffectStrength.Value))
             {
                 strengthSlider.SetValueWithoutNotify(Plugin.EffectStrength.Value);
                 UpdateStrengthLabel();
             }
+            SyncXrSliders();
+        }
+
+        // Returns whether the row's visibility changed.
+        private static bool SetShown(GameObject row, bool show)
+        {
+            if (row == null || row.activeSelf == show) return false;
+            row.SetActive(show);
+            if (row.transform.parent is RectTransform parent) LayoutRebuilder.MarkLayoutForRebuild(parent);
+            return true;
+        }
+
+        // New values and label strings only when a setting changed. A label is placed once it is
+        // shown (placing needs its layout), which may be at a later Sync.
+        private static void SyncXrSliders()
+        {
+            int height = Plugin.XrResolutionHeight.Value;
+            string aspect = Plugin.XrAspect.Value;
+            if (height != shownHeight || aspect != shownAspect)
+            {
+                shownHeight = height;
+                shownAspect = aspect;
+                resolutionTextPlaced = aspectTextPlaced = false;
+                if (resolutionSlider != null) resolutionSlider.SetValueWithoutNotify(Mathf.Max(0, Array.IndexOf(XrResolution.Heights, height)));
+                if (resolutionText != null) resolutionText.text = XrResolution.Label(height);
+                if (aspectSlider != null) aspectSlider.SetValueWithoutNotify(Mathf.Max(0, Array.IndexOf(XrResolution.Aspects, aspect)));
+                if (aspectText != null) aspectText.text = aspect;
+            }
+            if (!resolutionTextPlaced) resolutionTextPlaced = PlaceValueText(resolutionText, resolutionSlider);
+            if (!aspectTextPlaced) aspectTextPlaced = PlaceValueText(aspectText, aspectSlider);
+        }
+
+        // The game's number label (SliderDiscreteNumber) can only show numbers, so its text is
+        // written here and placed the way it places it: shifted against the handle so it stays
+        // inside the slider. Returns false while the label isn't shown (nothing to lay out).
+        private static bool PlaceValueText(Text text, Slider slider)
+        {
+            if (text == null || slider == null) return true;
+            if (!text.isActiveAndEnabled) return false;
+            RectTransform rect = text.rectTransform;
+            LayoutRebuilder.ForceRebuildLayoutImmediate(rect);
+            float half = rect.rect.width * 0.5f;
+            rect.anchoredPosition = new Vector2(Mathf.Lerp(half, -half, slider.normalizedValue), rect.anchoredPosition.y);
+            return true;
         }
 
         private static void UpdateStrengthLabel()
@@ -174,70 +234,44 @@ namespace LiftoffStereo3D
             toggle.interactable = true;
             toggle.SetIsOnWithoutNotify(Plugin.StereoEnabled.Value);
             toggle.onValueChanged.AddListener(isOn => Plugin.StereoEnabled.Value = isOn);
-            LinkNavigation(anchorSlider, toggle);
+            navAbove = anchorSlider;
+            explicitNavigation = anchorSlider.navigation.mode == Navigation.Mode.Explicit;
+            navBelow = explicitNavigation ? anchorSlider.navigation.selectOnDown : null;
+            belowLinksUp = navBelow != null && navBelow.navigation.mode == Navigation.Mode.Explicit && navBelow.navigation.selectOnUp == anchorSlider;
 
+            Transform after = row.transform;
             try
             {
-                AddStrengthSlider(anchorRow, row.transform, toggle);
+                after = AddStrengthSlider(anchorRow, after) ?? after;
             }
             catch (Exception e)
             {
                 Plugin.Log.LogError("Could not add the 3D Effect Strength slider: " + e);
             }
+            try
+            {
+                AddXrSliders(anchorRow, after);
+            }
+            catch (Exception e)
+            {
+                Plugin.Log.LogError("Could not add the XR Resolution and XR Aspect sliders: " + e);
+            }
+            shownHeight = -1;  // the new sliders need their values and labels
             Sync();
+            RelinkNavigation();
 
             if (container is RectTransform containerRect) LayoutRebuilder.MarkLayoutForRebuild(containerRect);
             Plugin.Log.LogInfo($"Added the Stereoscopic 3D toggle below '{anchorRow.name}' in '{container.name}'.");
         }
 
         /// <summary>
-        /// Clones the game's vertical position slider block (header + slider with its number label)
-        /// and places it below the toggle row, shown only while stereo 3D is on.
+        /// The 3D Effect Strength slider, below the toggle row, shown only while stereo 3D is on.
+        /// Returns its block, or null.
         /// </summary>
-        private static void AddStrengthSlider(Transform sliderBlock, Transform toggleRow, Toggle above)
+        private static Transform AddStrengthSlider(Transform sliderBlock, Transform after)
         {
-            GameObject block = UnityEngine.Object.Instantiate(sliderBlock.gameObject, toggleRow.parent, false);
-            block.name = "Stereo3DStrengthSlider";
-            block.transform.SetSiblingIndex(toggleRow.GetSiblingIndex() + 1);
-
-            foreach (Component component in block.GetComponentsInChildren<Component>(true))
-            {
-                if (component == null) continue;
-                string typeName = component.GetType().FullName ?? "";
-                if (typeName.StartsWith("I2.Loc.Localize", StringComparison.Ordinal)) UnityEngine.Object.DestroyImmediate(component);
-            }
-
-            strengthSlider = block.GetComponentInChildren<Slider>(true);
-            if (strengthSlider == null)
-            {
-                Plugin.Log.LogError("The cloned slider block has no Slider; removing it.");
-                UnityEngine.Object.Destroy(block);
-                return;
-            }
-
-            // Header: the block's own header field if it has one, else any text outside the slider.
-            Text header = null;
-            SliderUIBlock uiBlock = block.GetComponentInChildren<SliderUIBlock>(true);
-            if (uiBlock != null) header = Traverse.Create(uiBlock).Field<Text>("header").Value;
-            if (header == null)
-            {
-                foreach (Text text in block.GetComponentsInChildren<Text>(true))
-                {
-                    if (!text.transform.IsChildOf(strengthSlider.transform)) { header = text; break; }
-                }
-            }
-            if (header != null) header.text = SliderLabel;
-
-            foreach (ToolTipTrigger trigger in block.GetComponentsInChildren<ToolTipTrigger>(true))
-            {
-                var t = Traverse.Create(trigger);
-                t.Field("textSource").SetValue(ToolTipTrigger.TextSource.FromScript);
-                t.Field("scriptSourceText").SetValue(SliderTooltip);
-            }
-
-            strengthSlider.onValueChanged = new Slider.SliderEvent();  // the number label adds its listener in Start
-            strengthSlider.interactable = true;
-            strengthSlider.wholeNumbers = true;
+            GameObject block = CloneSliderBlock(sliderBlock, after, "Stereo3DStrengthSlider", SliderLabel, SliderTooltip, out strengthSlider);
+            if (block == null) return null;
             strengthSlider.minValue = 0f;
             strengthSlider.maxValue = Plugin.MaxEffectStrength;
             strengthSlider.SetValueWithoutNotify(Plugin.EffectStrength.Value);
@@ -251,43 +285,150 @@ namespace LiftoffStereo3D
                 label.Field("suffix").SetValue("%");
             }
 
-            LinkNavigation(above, strengthSlider);
             sliderRow = block;
             block.SetActive(Plugin.StereoEnabled.Value);
             Plugin.Log.LogInfo("Added the 3D Effect Strength slider below the Stereoscopic 3D toggle.");
+            return block.transform;
         }
 
-        // Keep controller/radio navigation working: slider -> new toggle -> whatever came after the slider.
-        private static void LinkNavigation(Selectable above, Selectable added)
+        /// <summary>
+        /// The XR Resolution (Monitor, 480p ... 2160p) and XR Aspect (4:3, 16:9, 21:9) sliders, in
+        /// steps. Shown with the goggles settings even while stereo 3D is off: they size the 2D
+        /// image in the headset too. XR Aspect only with an XR Resolution.
+        /// </summary>
+        private static void AddXrSliders(Transform sliderBlock, Transform after)
         {
-            Navigation aboveNav = above.navigation;
-            if (aboveNav.mode != Navigation.Mode.Explicit)
-            {
-                Navigation automatic = added.navigation;
-                automatic.mode = aboveNav.mode;
-                added.navigation = automatic;
-                return;
-            }
-            Selectable below = aboveNav.selectOnDown;
-            Navigation addedNav = added.navigation;
-            addedNav.mode = Navigation.Mode.Explicit;
-            addedNav.selectOnUp = above;
-            addedNav.selectOnDown = below;
-            addedNav.selectOnLeft = null;
-            addedNav.selectOnRight = null;
-            added.navigation = addedNav;
+            resolutionRow = CloneSliderBlock(sliderBlock, after, "Stereo3DXrResolutionSlider", ResolutionLabel, ResolutionTooltip, out resolutionSlider);
+            if (resolutionRow == null) return;
+            resolutionText = ValueTextOf(resolutionRow);
+            resolutionSlider.minValue = 0f;
+            resolutionSlider.maxValue = XrResolution.Heights.Length - 1;
+            resolutionSlider.onValueChanged.AddListener(value => Plugin.XrResolutionHeight.Value = XrResolution.Heights[Step(value, XrResolution.Heights.Length)]);
+            resolutionRow.SetActive(true);
 
-            aboveNav.selectOnDown = added;
-            above.navigation = aboveNav;
-            if (below != null)
+            aspectRow = CloneSliderBlock(sliderBlock, resolutionRow.transform, "Stereo3DXrAspectSlider", AspectLabel, AspectTooltip, out aspectSlider);
+            if (aspectRow == null) return;
+            aspectText = ValueTextOf(aspectRow);
+            aspectSlider.minValue = 0f;
+            aspectSlider.maxValue = XrResolution.Aspects.Length - 1;
+            aspectSlider.onValueChanged.AddListener(value => Plugin.XrAspect.Value = XrResolution.Aspects[Step(value, XrResolution.Aspects.Length)]);
+            aspectRow.SetActive(Plugin.XrResolutionHeight.Value > 0);
+            Plugin.Log.LogInfo("Added the XR Resolution and XR Aspect sliders.");
+        }
+
+        private static int Step(float value, int count) => Mathf.Clamp(Mathf.RoundToInt(value), 0, count - 1);
+
+        // The game's number label, switched off (its Start would subscribe it to the slider and
+        // overwrite the text with a number): its Text shows our value instead.
+        private static Text ValueTextOf(GameObject block)
+        {
+            SliderDiscreteNumber number = block.GetComponentInChildren<SliderDiscreteNumber>(true);
+            if (number == null) return null;
+            number.enabled = false;
+            return Traverse.Create(number).Field<Text>("txt").Value;
+        }
+
+        /// <summary>
+        /// Clones the game's vertical position slider block (header + slider with its number label),
+        /// places it below after, and gives it a header and tooltip. The slider has no listeners
+        /// and steps in whole numbers. Returns null (logged) if the clone has no slider.
+        /// </summary>
+        private static GameObject CloneSliderBlock(Transform sliderBlock, Transform after, string name, string label, string tooltip, out Slider slider)
+        {
+            GameObject block = UnityEngine.Object.Instantiate(sliderBlock.gameObject, after.parent, false);
+            block.name = name;
+            block.transform.SetSiblingIndex(after.GetSiblingIndex() + 1);
+
+            foreach (Component component in block.GetComponentsInChildren<Component>(true))
             {
-                Navigation belowNav = below.navigation;
-                if (belowNav.mode == Navigation.Mode.Explicit && belowNav.selectOnUp == above)
+                if (component == null) continue;
+                string typeName = component.GetType().FullName ?? "";
+                if (typeName.StartsWith("I2.Loc.Localize", StringComparison.Ordinal)) UnityEngine.Object.DestroyImmediate(component);
+            }
+
+            slider = block.GetComponentInChildren<Slider>(true);
+            if (slider == null)
+            {
+                Plugin.Log.LogError($"The cloned slider block for {label} has no Slider; removing it.");
+                UnityEngine.Object.Destroy(block);
+                return null;
+            }
+
+            // Header: the block's own header field if it has one, else any text outside the slider.
+            Text header = null;
+            SliderUIBlock uiBlock = block.GetComponentInChildren<SliderUIBlock>(true);
+            if (uiBlock != null) header = Traverse.Create(uiBlock).Field<Text>("header").Value;
+            if (header == null)
+            {
+                foreach (Text text in block.GetComponentsInChildren<Text>(true))
                 {
-                    belowNav.selectOnUp = added;
-                    below.navigation = belowNav;
+                    if (!text.transform.IsChildOf(slider.transform)) { header = text; break; }
                 }
             }
+            if (header != null) header.text = label;
+
+            foreach (ToolTipTrigger trigger in block.GetComponentsInChildren<ToolTipTrigger>(true))
+            {
+                var t = Traverse.Create(trigger);
+                t.Field("textSource").SetValue(ToolTipTrigger.TextSource.FromScript);
+                t.Field("scriptSourceText").SetValue(tooltip);
+            }
+
+            slider.onValueChanged = new Slider.SliderEvent();  // a number label adds its listener in Start
+            slider.interactable = true;
+            slider.wholeNumbers = true;
+            return block;
+        }
+
+        /// <summary>
+        /// Keeps controller/keyboard navigation working through the shown rows: the game's slider,
+        /// the toggle, each of our shown sliders, then whatever came after the game's slider.
+        /// </summary>
+        private static void RelinkNavigation()
+        {
+            if (navAbove == null || toggle == null) return;
+            navChain.Clear();
+            navChain.Add(navAbove);
+            navChain.Add(toggle);
+            AddIfShown(strengthSlider, sliderRow);
+            AddIfShown(resolutionSlider, resolutionRow);
+            AddIfShown(aspectSlider, aspectRow);
+
+            if (!explicitNavigation)
+            {
+                for (int i = 1; i < navChain.Count; i++)
+                {
+                    Navigation automatic = navChain[i].navigation;
+                    automatic.mode = navAbove.navigation.mode;
+                    navChain[i].navigation = automatic;
+                }
+                return;
+            }
+
+            Navigation aboveNav = navAbove.navigation;
+            aboveNav.selectOnDown = navChain[1];
+            navAbove.navigation = aboveNav;
+            for (int i = 1; i < navChain.Count; i++)
+            {
+                Navigation nav = navChain[i].navigation;
+                nav.mode = Navigation.Mode.Explicit;
+                nav.selectOnUp = navChain[i - 1];
+                nav.selectOnDown = i + 1 < navChain.Count ? navChain[i + 1] : navBelow;
+                nav.selectOnLeft = null;
+                nav.selectOnRight = null;
+                navChain[i].navigation = nav;
+            }
+            if (belowLinksUp)
+            {
+                Navigation belowNav = navBelow.navigation;
+                belowNav.selectOnUp = navChain[navChain.Count - 1];
+                navBelow.navigation = belowNav;
+            }
+        }
+
+        private static void AddIfShown(Selectable selectable, GameObject row)
+        {
+            if (selectable != null && row != null && row.activeSelf) navChain.Add(selectable);
         }
 
         private static string Describe(Transform t, int depth)

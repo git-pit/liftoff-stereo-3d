@@ -37,10 +37,18 @@ namespace LiftoffStereo3D
         internal static ConfigEntry<bool> EyeFoliageShadows;
         internal static ConfigEntry<bool> EyeOcclusionCulling;
         internal static ConfigEntry<float> EyeFarClip;
+        internal static ConfigEntry<int> EyePixelLightCount;
+        internal static ConfigEntry<float> GcTimeSliceMs;
+        internal static ConfigEntry<bool> AutoEnableGraphicsJobs;
         internal static ConfigEntry<bool> ProfileMainThread;
         internal static ConfigEntry<bool> BenchmarkFlight;
+        internal static ConfigEntry<string> BenchmarkAB;
         internal static ConfigEntry<bool> DumpMenu;
         internal static ConfigEntry<KeyboardShortcut> SnapshotKey;
+        internal static ConfigEntry<int> XrResolutionHeight;
+        internal static ConfigEntry<string> XrAspect;
+        internal static ConfigEntry<LayerSwapchainMode> LayerSwapchains;
+        internal static ConfigEntry<string> RestoreResolution;
 
         private float nextStatusPoll;
         private string lastStatus;
@@ -48,6 +56,42 @@ namespace LiftoffStereo3D
         private void Awake()
         {
             Log = Logger;
+            BindSettings();
+            BindXrSettings();
+            XrResolution.RecoverAtStartup();
+            GraphicsJobsRepair.Run(AutoEnableGraphicsJobs.Value);
+
+            StereoEnabled.SettingChanged += (_, __) =>
+            {
+                Log.LogInfo("Stereoscopic 3D " + (StereoEnabled.Value ? "enabled." : "disabled."));
+                if (!StereoEnabled.Value) StereoRenderer.ReleaseTargets();
+                XrMenuToggle.Sync();
+            };
+            EffectStrength.SettingChanged += (_, __) => XrMenuToggle.Sync();
+            XrResolutionHeight.SettingChanged += (_, __) => XrMenuToggle.Sync();
+            XrAspect.SettingChanged += (_, __) => XrMenuToggle.Sync();
+
+            string pluginDirectory = Path.GetDirectoryName(Info.Location);
+            LayerBridge.Initialize(pluginDirectory);
+            if (LayerBridge.Loaded) Log.LogInfo("OpenXR layer ready: " + LayerBridge.Status);
+            else Log.LogError("Stereo 3D is unavailable: " + LayerBridge.LoadError);
+
+            var harmony = new Harmony(Guid);
+            PatchMenu(harmony);
+            if (GogglesHook.Install(harmony))
+            {
+                QueuedDrawReplay.Install(harmony);
+                StereoRenderer.InstallFramePasses();
+            }
+            LiftoffStereo3D.BenchmarkFlight.Install();
+            if (ProfileMainThread.Value) LoopProfiler.Install();
+            FrameStats.Start();
+            GcTimeSlice.Install();
+            LiftoffStereo3D.BenchmarkAB.Install(Config);
+        }
+
+        private void BindSettings()
+        {
             const string section = "Stereo 3D";
             StereoEnabled = Config.Bind(section, "Enabled", false,
                 "Show the XR goggles screen in stereoscopic 3D. Same as the Stereoscopic 3D toggle in Options > XR goggles.");
@@ -67,8 +111,8 @@ namespace LiftoffStereo3D
             SkipMonitorRender = Config.Bind("Performance", "SkipMonitorRender", true,
                 "While stereo is drawn, skip the game's normal render for the monitor and show the left eye there instead. Saves about a full frame of GPU work.");
             EyeResolution = Config.Bind("Performance", "EyeResolution", 100f,
-                new ConfigDescription("Render resolution of both eyes (always the same). 100% renders each eye at half the game resolution in both directions " +
-                                      "(1720x720 for 3440x1440), which is still sharper than the headset can show the virtual screen. Lower it if the frame rate drops below the headset's; raise it to supersample.",
+                new ConfigDescription("Render resolution of both eyes (always the same). 100% renders each eye at the XR Resolution ([XR] Resolution), or, with " +
+                                      "Resolution = Monitor, at half the game resolution in both directions (1720x720 for 3440x1440). Lower it if the frame rate drops below the headset's; raise it to supersample.",
                     new AcceptableValueRange<float>(50f, 200f)));
             EyeEffectsOff = Config.Bind("Performance", "EyeEffectsOff", "",
                 "Comma-separated camera effects (component type names, as listed in the log) to switch off in the headset only, to save GPU time.");
@@ -92,37 +136,47 @@ namespace LiftoffStereo3D
             EyeFarClip = Config.Bind("Performance", "EyeFarClip", 0f,
                 new ConfigDescription("View distance in metres for the eye renders; 0 keeps the game's. Fewer distant objects means less main thread work per eye.",
                     new AcceptableValueRange<float>(0f, 100000f)));
+            EyePixelLightCount = Config.Bind("Performance", "EyePixelLightCount", 0,
+                new ConfigDescription("Per-pixel lights in the headset only; 0 keeps the game's. Every extra light draws the objects it lights again, once per eye.",
+                    new AcceptableValueRange<int>(0, 8)));
+            GcTimeSliceMs = Config.Bind("Performance", "GcTimeSliceMs", 0f,
+                new ConfigDescription("Most time in milliseconds Unity's garbage collector may take per frame; 0 keeps boot.config's (3 ms for Liftoff). " +
+                                      "Smaller slices spread a collection over more frames with smaller hitches. Applies to the whole game, not only the headset.",
+                    new AcceptableValueRange<float>(0f, 3f)));
+            AutoEnableGraphicsJobs = Config.Bind("Performance", "AutoEnableGraphicsJobs", true,
+                "Put gfx-enable-gfx-jobs=1 back into Liftoff_Data\\boot.config at start-up when a game update or file check removed it " +
+                "(takes effect at the next start). Stereo 3D needs Unity graphics jobs for full frame rate.");
             ProfileMainThread = Config.Bind("Diagnostics", "ProfileMainThread", false,
                 "Time every step of the frame on the main thread and write the most expensive ones to the log every 10 s. Takes effect at the next game start.");
             BenchmarkFlight = Config.Bind("Diagnostics", "BenchmarkFlight", false,
                 "Fly the flight camera in a fixed 10 s loop over the level (the drone stays put), to measure performance the same way every time.");
+            BenchmarkAB = Config.Bind("Diagnostics", "BenchmarkAB", "",
+                "While BenchmarkFlight runs, switch one setting between your value (A) and a test value (B) at every 10 s status line, so both fly the same loop. " +
+                "Format Section.Key=value, e.g. Performance.EyeShadowDistance=120. Each status line ends with the variant it measured. The test value isn't saved.");
             DumpMenu = Config.Bind("Diagnostics", "LogMenuHierarchy", false,
                 "Write the XR goggles options menu hierarchy to the BepInEx log once per session.");
             SnapshotKey = Config.Bind("Diagnostics", "SnapshotKey", new KeyboardShortcut(KeyCode.F9, KeyCode.LeftControl),
                 "Saves the next stereo frame, as sent to the headset, to BepInEx\\stereo3d-snapshot.png.");
+        }
 
-            StereoEnabled.SettingChanged += (_, __) =>
-            {
-                Log.LogInfo("Stereoscopic 3D " + (StereoEnabled.Value ? "enabled." : "disabled."));
-                if (!StereoEnabled.Value) StereoRenderer.ReleaseTargets();
-                XrMenuToggle.Sync();
-            };
-            EffectStrength.SettingChanged += (_, __) => XrMenuToggle.Sync();
-
-            string pluginDirectory = Path.GetDirectoryName(Info.Location);
-            LayerBridge.Initialize(pluginDirectory);
-            if (LayerBridge.Loaded) Log.LogInfo("OpenXR layer ready: " + LayerBridge.Status);
-            else Log.LogError("Stereo 3D is unavailable: " + LayerBridge.LoadError);
-
-            var harmony = new Harmony(Guid);
-            PatchMenu(harmony);
-            if (GogglesHook.Install(harmony))
-            {
-                QueuedDrawReplay.Install(harmony);
-                StereoRenderer.InstallFramePasses();
-            }
-            LiftoffStereo3D.BenchmarkFlight.Install();
-            if (ProfileMainThread.Value) LoopProfiler.Install();
+        private void BindXrSettings()
+        {
+            const string section = "XR";
+            XrResolutionHeight = Config.Bind(section, "Resolution", 0,
+                new ConfigDescription("Rows of each eye's image in the XR goggles (480, 720, 1080, 1440 or 2160), at XR Aspect; same as the XR Resolution slider in Options > XR goggles. " +
+                                      "While the goggles show the game, the game window is set to one eye's size (the HUD and menus lay out at it) and put back afterwards. " +
+                                      "0 = Monitor: the game window's size, each eye squeezed to half of it.",
+                    new AcceptableValueList<int>(XrResolution.Heights)));
+            XrAspect = Config.Bind(section, "Aspect", "16:9",
+                new ConfigDescription("Shape of each eye's image with an XR Resolution: 4:3, 16:9 or 21:9 (width = rows x aspect, e.g. 1280x720 at 16:9). " +
+                                      "Same as the XR Aspect slider in Options > XR goggles.",
+                    new AcceptableValueList<string>(XrResolution.Aspects)));
+            LayerSwapchains = Config.Bind(section, "LayerSwapchains", LayerSwapchainMode.Auto,
+                "How the eye images reach the headset with an XR Resolution. Auto: side by side through the game's swapchain, and the OpenXR layer's own " +
+                "swapchain per eye (Direct3D 11) when the pair is wider than the goggles allow (2160p 21:9). Always: the layer's swapchains for every XR Resolution " +
+                "(no swapchain change when menus switch to 2D). Never: pairs that are too wide are shrunk (the log says so).");
+            RestoreResolution = Config.Bind(section, "RestoreResolution", "",
+                "Internal: the game window size (WxH:Mode) to put back at the next start if the game closed while an XR Resolution was applied. Leave empty.");
         }
 
         // The menu methods are found by name; if a game update renames them, stereo still works
@@ -144,9 +198,12 @@ namespace LiftoffStereo3D
             if (SnapshotKey.Value.IsDown()) StereoRenderer.RequestSnapshot();
             ReloadConfigIfEdited();
             FrameStats.Sample();
+            XrResolution.Update();
+            LiftoffStereo3D.BenchmarkAB.Update();
 
             if (!LayerBridge.Loaded || Time.unscaledTime < nextStatusPoll) return;
             nextStatusPoll = Time.unscaledTime + 10f;
+            PacingWarnings.Check();
             string status = LayerBridge.Status;
             LayerBridge.GetCounters(out ulong seen, out ulong split, out ulong fallbacks, out ulong empty);
             // Log when the submitted layers change, and every 10 s while stereo is drawn.
@@ -168,10 +225,14 @@ namespace LiftoffStereo3D
             lastLogFrame = frame;
             Log.LogInfo($"OpenXR layer: {status} | goggles {StereoRenderer.GogglesState()}, frames {seen} (+{seen - lastSeen}), " +
                         $"split {split} (+{split - lastSplit}), projection fallbacks {fallbacks}" +
-                        (ipd > 0f ? $", headset IPD {ipd * 1000f:0.0} mm" : "") +
-                        $", game {fps:0} fps" + (StereoRenderer.StereoActive ? " (stereo)" : " (2D)") + " | " + FrameStats.Report());
+                        (ipd > 0f ? $", headset IPD {ipd * 1000f:0.0} mm" : "") + EyeSwapchainCounts() +
+                        $", game {fps:0} fps" + (StereoRenderer.StereoActive ? " (stereo)" : " (2D)") + " | " + FrameStats.Report() +
+                        LiftoffStereo3D.BenchmarkAB.WindowLabel());
+            string pacing = FrameStats.PacingReport();
+            if (pacing.Length > 0) Log.LogInfo(pacing);
             string profile = LoopProfiler.Report();
             if (profile.Length > 0) Log.LogInfo(profile);
+            LiftoffStereo3D.BenchmarkAB.NextWindow();  // after the status line, so each window measures one variant
             lastStatus = status;
             lastSeen = seen;
             lastSplit = split;
@@ -214,8 +275,22 @@ namespace LiftoffStereo3D
         private int lastLogFrame;
         private bool reportedStall;
 
+        private static string EyeSwapchainCounts()
+        {
+            LayerStats stats = LayerBridge.Stats;
+            if (stats.eyeSwapchainFrames == 0 && stats.eyeSwapchainFallbacks == 0) return "";
+            return $", eye swapchain frames {stats.eyeSwapchainFrames} ({stats.eyeSwapchainWidth}x{stats.eyeSwapchainHeight}), fallbacks {stats.eyeSwapchainFallbacks}";
+        }
+
+        private void OnApplicationQuit()
+        {
+            XrResolution.RestoreForExit();
+        }
+
         private void OnDestroy()
         {
+            XrResolution.RestoreForExit();
+            LiftoffStereo3D.BenchmarkAB.Restore();
             StereoRenderer.ReleaseTargets();
         }
     }

@@ -19,8 +19,9 @@ jobs: render work moves off the main thread, and stereo needs that for 90 fps (s
 `.\build.ps1 -Uninstall` removes the mod (with its config and snapshot) and that line from the game
 again, and BepInEx too unless other BepInEx mods are installed. If `boot.config` already sets
 `gfx-enable-gfx-jobs` to another value, `-Install` leaves it alone and warns.
-A Steam "verify game files" check may restore the original `boot.config`; run `-Install` again
-after one.
+Game updates and Steam's "verify game files" restore the original `boot.config` (an update on
+2026-12-06 did). The mod puts the line back itself at the next game start and logs an error asking
+for one restart (`[Performance] AutoEnableGraphicsJobs`, on by default); `-Install` fixes it too.
 
 Build requirements: Visual Studio C++ build tools (for the OpenXR layer) and the .NET SDK
 (its C# compiler builds the plugin against the game's own assemblies).
@@ -34,6 +35,16 @@ In Options > Graphics > XR Goggles, with **Enable XR goggles** on:
 - **Stereoscopic 3D**: on or off.
 - **3D Effect Strength** (shown while stereo is on): 0–300%. 100% places the eye cameras 6.4 cm
   apart, an average eye distance; higher values exaggerate depth.
+- **XR Resolution**: Monitor (the game window's size, each eye squeezed to half of it), or each
+  eye's image at 480p, 720p, 1080p, 1440p or 2160p. While the goggles show the game, the game
+  window is set to one eye's size (the HUD and menus lay out at it) and put back when they stop,
+  when you pick Monitor, and when the game quits (after a crash, at the next start).
+- **XR Aspect** (with an XR Resolution): 4:3, 16:9 or 21:9; each eye is rows × aspect wide
+  (1280x720 at 720p 16:9).
+
+Each choice is logged as `XR frame: ...` with the actual size of each eye and how it reaches the
+headset. Pairs wider than the goggles accept (2160p 21:9) use the OpenXR layer's own swapchain per
+eye (Direct3D 11; `[XR] LayerSwapchains`).
 
 Your eye distance (IPD) is read from the headset automatically (logged as `headset IPD`), so far
 scenery sits at infinity. There is no IPD slider; `AutoIpd = false` plus `ScreenSeparation` in the
@@ -75,7 +86,7 @@ while stereo is drawn:
 | `EyeLodBias` | 0 (game's) | Simpler models sooner with values below 1. Without graphics jobs, 0 means 0.5 (and the log warns). |
 | `EyeFoliageDensity` | 50 | Grass/straw density in %. Biggest GPU saving. |
 | `EyeFoliageShadows` | false | Grass/straw shadows. |
-| `EyeResolution` | 100 | Per-eye resolution: 100% = half the game resolution each way (1720x720 for 3440x1440), already sharper than the headset shows the virtual screen. 50–200. |
+| `EyeResolution` | 100 | Per-eye render resolution: 100% = the XR Resolution, or with Monitor half the game resolution each way (1720x720 for 3440x1440). 50–200. |
 | `EyeShadowDistance` | 0 (game's) | Shorter shadow distance in metres. |
 | `EyeShadowCascades` | 0 (game's) | 1, 2 or 4 shadow cascades. |
 | `EyeEffectsOff` | empty | Camera effects to drop in the headset, e.g. `AmplifyOcclusionEffect`. Measured: almost no gain. |
@@ -110,11 +121,15 @@ Diagnostics (`[Diagnostics]`):
 - `src/Plugin/Plugin.cs`: settings, status log, live config reload.
 - `src/Plugin/StereoRenderer.cs`: eye rendering, packing, submitting to the goggles plugin.
 - `src/Plugin/QueuedDrawReplay.cs`: foliage replay for the second eye.
-- `src/Plugin/XrMenuToggle.cs`: the toggle and slider in the XR goggles menu.
+- `src/Plugin/XrMenuToggle.cs`: the toggle and sliders in the XR goggles menu.
+- `src/Plugin/XrResolution.cs`: XR Resolution / Aspect, the game window size and its restore.
+- `src/Plugin/FrameLayout.cs`: eye and frame sizes, and which path the eyes take to the headset.
+- `src/Plugin/HudCompositor.cs`: draws the HUD over full-resolution eyes when the window is smaller.
 - `src/Plugin/GogglesHook.cs`: finds and hooks the game's goggles frame submit.
 - `src/Plugin/LayerBridge.cs`: loads the OpenXR layer and talks to it.
 - `src/Plugin/FrameStats.cs`: frame timing for the log.
 - `src/Plugin/LoopProfiler.cs`: the main thread profiler.
 - `src/Plugin/BenchmarkFlight.cs`: the benchmark camera loop.
 - `src/Layer/stereo_layer.cpp`: the OpenXR API layer; `test_layer.cpp` tests it against a fake runtime.
+- `src/Layer/eye_swapchains.cpp`: the layer's own swapchain per eye (Direct3D 11).
 - `vendor/BepInEx_5.4.23.5`: the mod loader that `-Install` copies into the game.
