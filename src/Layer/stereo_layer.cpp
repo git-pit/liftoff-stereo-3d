@@ -22,6 +22,8 @@
 // For the plugin's status log the layer also measures frame pacing (LS3D_GetStats): headset
 // frames missed between xrWaitFrame calls, time the render thread blocks inside the runtime,
 // and render-thread timestamps of the plugin's eye pass and submit (timing render events).
+// The headset's refresh rate comes from XR_FB_display_refresh_rate, which the layer enables on
+// the game's instance when the runtime has it.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -83,6 +85,7 @@ PFN_xrDestroySwapchain g_nextDestroySwapchain = nullptr;
 PFN_xrEnumerateSwapchainImages g_nextEnumerateSwapchainImages = nullptr;
 PFN_xrAcquireSwapchainImage g_nextAcquireSwapchainImage = nullptr;
 PFN_xrReleaseSwapchainImage g_nextReleaseSwapchainImage = nullptr;
+PFN_xrGetDisplayRefreshRateFB g_nextGetDisplayRefreshRate = nullptr;  // only when the extension is enabled
 
 std::atomic<int> g_active{0};
 std::atomic<int> g_nextFrameKind{(int)FrameKind::Mono};
@@ -119,7 +122,13 @@ const int kEventSubmit = 0x4C533312;
 // A longer gap between frames is a pause (goggles off, loading), not frames missed by a late app.
 const int64_t kPauseNs = 1000000000;
 
-std::atomic<int64_t> g_displayPeriodNs{0};
+// Where the headset's refresh period comes from (LS3D_Stats.refreshSource).
+enum class RefreshSource : int { Unknown = 0, Runtime = 1, ShortestPeriod = 2 };
+
+std::atomic<int64_t> g_refreshPeriodNs{0};  // the headset's refresh period
+std::atomic<int> g_refreshSource{(int)RefreshSource::Unknown};
+std::atomic<bool> g_refreshStale{true};     // a new session: ask for the refresh rate again
+std::atomic<int64_t> g_appPeriodNs{0};      // latest predictedDisplayPeriod
 std::atomic<uint64_t> g_waitFrames{0};
 std::atomic<uint64_t> g_missedFrames{0};
 std::atomic<uint64_t> g_blockedWaitImageNs{0};
@@ -158,17 +167,49 @@ void Accumulate(std::atomic<uint64_t>& counter, uint64_t amount) {
     counter.fetch_add(amount, std::memory_order_relaxed);
 }
 
-// Each xrWaitFrame predicts the display time of the next headset frame this app renders. A gap
-// of more than 1.5 periods since the previous one means the headset showed frames in between
-// without a new image from the game (reprojected or repeated): those are the missed frames.
-void CountDisplayFrame(const XrFrameState& state) {
+// The headset's refresh period, kept up to date on the frame thread. xrWaitFrame's
+// predictedDisplayPeriod can't stand in for it: SteamVR reports the interval it paces the app
+// at, e.g. 16.7 ms on a 120 Hz headset while the game makes 60 fps. The runtime's refresh rate
+// (XR_FB_display_refresh_rate) is asked once per session; without it, the shortest period
+// reported this session is the best guess (right once the game has kept up for a frame).
+void UpdateRefreshPeriod(XrSession session, XrDuration reported) {
+    static bool asked = false;      // frame thread only, like everything in xrWaitFrame
+    static XrDuration shortest = 0;
+    if (g_refreshStale.exchange(false, std::memory_order_relaxed)) {
+        asked = false;
+        shortest = 0;
+        g_refreshSource.store((int)RefreshSource::Unknown, std::memory_order_relaxed);
+    }
+    if (!asked) {
+        asked = true;
+        float hz = 0.0f;
+        if (g_nextGetDisplayRefreshRate && !XR_FAILED(g_nextGetDisplayRefreshRate(session, &hz)) && hz > 1.0f) {
+            g_refreshPeriodNs.store((int64_t)(1e9 / hz + 0.5), std::memory_order_relaxed);
+            g_refreshSource.store((int)RefreshSource::Runtime, std::memory_order_relaxed);
+        }
+    }
+    if (g_refreshSource.load(std::memory_order_relaxed) == (int)RefreshSource::Runtime || reported <= 0) return;
+    if (shortest == 0 || reported < shortest) {
+        shortest = reported;
+        g_refreshPeriodNs.store(reported, std::memory_order_relaxed);
+        g_refreshSource.store((int)RefreshSource::ShortestPeriod, std::memory_order_relaxed);
+    }
+}
+
+// Each xrWaitFrame predicts the display time of the next headset frame this app renders, so the
+// previous frame stayed on screen from its display time to this one. Every headset refresh in
+// that gap beyond the first repeated the game's image (reprojected): a missed frame. Rounding
+// to whole refreshes absorbs the runtime's nominal-versus-measured rate (120 vs 119.88 Hz).
+void CountDisplayFrame(XrSession session, const XrFrameState& state) {
     static XrTime lastDisplayTime = 0;  // OpenXR forbids concurrent xrWaitFrame calls on a session
-    XrDuration period = state.predictedDisplayPeriod;
     Accumulate(g_waitFrames, 1);
-    if (period > 0) g_displayPeriodNs.store(period, std::memory_order_relaxed);
+    if (state.predictedDisplayPeriod > 0) g_appPeriodNs.store(state.predictedDisplayPeriod, std::memory_order_relaxed);
+    UpdateRefreshPeriod(session, state.predictedDisplayPeriod);
+    int64_t refresh = g_refreshPeriodNs.load(std::memory_order_relaxed);
     XrDuration gap = state.predictedDisplayTime - lastDisplayTime;
-    if (state.shouldRender && lastDisplayTime != 0 && period > 0 && gap * 2 > period * 3 && gap < kPauseNs) {
-        Accumulate(g_missedFrames, (uint64_t)((gap + period / 2) / period - 1));
+    if (state.shouldRender && lastDisplayTime != 0 && refresh > 0 && gap > 0 && gap < kPauseNs) {
+        int64_t shown = (gap + refresh / 2) / refresh;  // headset refreshes the previous image covered
+        if (shown > 1) Accumulate(g_missedFrames, (uint64_t)(shown - 1));
     }
     lastDisplayTime = state.predictedDisplayTime;
 }
@@ -479,7 +520,7 @@ XrResult XRAPI_CALL Hook_xrEndFrame(XrSession session, const XrFrameEndInfo* fra
 XrResult XRAPI_CALL Hook_xrWaitFrame(XrSession session, const XrFrameWaitInfo* frameWaitInfo, XrFrameState* frameState) {
     if (!g_nextWaitFrame) return XR_ERROR_RUNTIME_FAILURE;
     XrResult result = g_nextWaitFrame(session, frameWaitInfo, frameState);
-    if (!XR_FAILED(result) && frameState) CountDisplayFrame(*frameState);
+    if (!XR_FAILED(result) && frameState) CountDisplayFrame(session, *frameState);
     return result;
 }
 
@@ -493,11 +534,14 @@ XrResult XRAPI_CALL Hook_xrWaitSwapchainImage(XrSwapchain swapchain, const XrSwa
     return result;
 }
 
-// The eye swapchains need the session's Direct3D 11 device, from its graphics binding.
+// The eye swapchains need the session's Direct3D 11 device, from its graphics binding; a new
+// session may run at another refresh rate.
 XrResult XRAPI_CALL Hook_xrCreateSession(XrInstance instance, const XrSessionCreateInfo* createInfo, XrSession* session) {
     if (!g_nextCreateSession) return XR_ERROR_RUNTIME_FAILURE;
     XrResult result = g_nextCreateSession(instance, createInfo, session);
-    if (!XR_FAILED(result) && createInfo && session) eye_swapchains::OnSessionCreated(*session, createInfo->next);
+    if (XR_FAILED(result)) return result;
+    g_refreshStale.store(true, std::memory_order_relaxed);
+    if (createInfo && session) eye_swapchains::OnSessionCreated(*session, createInfo->next);
     return result;
 }
 
@@ -567,6 +611,35 @@ PFN_xrVoidFunction HookFor(const char* name) {
 
 XrResult XRAPI_CALL Layer_xrGetInstanceProcAddr(XrInstance instance, const char* name, PFN_xrVoidFunction* function);
 
+const char* const kRefreshRateExtension = "XR_FB_display_refresh_rate";
+
+bool Enables(const XrInstanceCreateInfo* info, const char* extension) {
+    for (uint32_t i = 0; info && info->enabledExtensionNames && i < info->enabledExtensionCount; ++i) {
+        if (info->enabledExtensionNames[i] && std::strcmp(info->enabledExtensionNames[i], extension) == 0) return true;
+    }
+    return false;
+}
+
+// Creates the game's instance with XR_FB_display_refresh_rate added, for the headset's refresh
+// rate (UpdateRefreshPeriod). The extension only adds two functions and an event for refresh
+// changes, which the game plugin never sees asked for and ignores. A runtime without it refuses
+// the instance; it is then created exactly as the game asked.
+XrResult CreateInstance(const XrInstanceCreateInfo* info, const XrApiLayerCreateInfo* forward,
+                        PFN_xrCreateApiLayerInstance next, XrInstance* instance, bool* refreshRate) {
+    *refreshRate = Enables(info, kRefreshRateExtension);
+    if (info && !*refreshRate) {
+        std::vector<const char*> names(info->enabledExtensionNames, info->enabledExtensionNames + info->enabledExtensionCount);
+        names.push_back(kRefreshRateExtension);
+        XrInstanceCreateInfo extended = *info;
+        extended.enabledExtensionCount = (uint32_t)names.size();
+        extended.enabledExtensionNames = names.data();
+        XrResult result = next(&extended, forward, instance);
+        *refreshRate = !XR_FAILED(result);
+        if (*refreshRate) return result;
+    }
+    return next(info, forward, instance);
+}
+
 XrResult XRAPI_CALL Layer_xrCreateApiLayerInstance(const XrInstanceCreateInfo* info,
                                                    const XrApiLayerCreateInfo* apiLayerInfo, XrInstance* instance) {
     if (!apiLayerInfo || !apiLayerInfo->nextInfo || !instance) return XR_ERROR_INITIALIZATION_FAILED;
@@ -578,7 +651,8 @@ XrResult XRAPI_CALL Layer_xrCreateApiLayerInstance(const XrInstanceCreateInfo* i
 
     XrApiLayerCreateInfo forward = *apiLayerInfo;
     forward.nextInfo = nextInfo->next;
-    XrResult result = nextInfo->nextCreateApiLayerInstance(info, &forward, instance);
+    bool refreshRate = false;
+    XrResult result = CreateInstance(info, &forward, nextInfo->nextCreateApiLayerInstance, instance, &refreshRate);
     if (XR_FAILED(result)) {
         char buf[96];
         std::snprintf(buf, sizeof(buf), "Creating the OpenXR instance failed (XrResult %d).", (int)result);
@@ -588,6 +662,9 @@ XrResult XRAPI_CALL Layer_xrCreateApiLayerInstance(const XrInstanceCreateInfo* i
 
     g_nextGetInstanceProcAddr = nextInfo->nextGetInstanceProcAddr;
     ResolveRuntimeFunctions(*instance);
+    // Without the extension enabled the runtime may still hand the function out, but calling it is invalid.
+    g_nextGetDisplayRefreshRate = nullptr;
+    if (refreshRate) ResolveNext(*instance, "xrGetDisplayRefreshRateFB", g_nextGetDisplayRefreshRate);
     g_active.store(g_nextEndFrame ? 1 : 0);
     SetStatus(g_nextEndFrame ? "OpenXR instance created; waiting for frames."
                              : "The runtime returned no xrEndFrame; stereo is unavailable.");
@@ -703,7 +780,7 @@ LS3D_EXPORT void LS3D_GetStats(LS3D_Stats* stats, int size) {
     if (!stats || size <= 0) return;
     LS3D_Stats s = {};
     s.size = (int32_t)sizeof(LS3D_Stats);
-    s.displayPeriodMs = NsToMs((uint64_t)g_displayPeriodNs.load());
+    s.displayPeriodMs = NsToMs((uint64_t)g_refreshPeriodNs.load());
     s.waitFrames = g_waitFrames.load();
     s.missedFrames = g_missedFrames.load();
     s.submits = g_submits.load();
@@ -723,6 +800,8 @@ LS3D_EXPORT void LS3D_GetStats(LS3D_Stats* stats, int size) {
     s.eyeSwapchainWidth = eyes.width;
     s.eyeSwapchainHeight = eyes.height;
     s.eyeSwapchainFormat = eyes.format;
+    s.appPeriodMs = NsToMs((uint64_t)g_appPeriodNs.load());
+    s.refreshSource = (int32_t)g_refreshSource.load();
     std::memcpy(stats, &s, (size_t)size < sizeof(s) ? (size_t)size : sizeof(s));
 }
 

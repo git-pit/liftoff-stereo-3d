@@ -83,7 +83,9 @@ namespace LiftoffStereo3D
             ulong missed = now.missedFrames - was.missedFrames, submits = now.submits - was.submits;
             double blockedWait = now.blockedWaitImageMs - was.blockedWaitImageMs;
             double blockedEnd = now.blockedEndFrameMs - was.blockedEndFrameMs;
-            string s = $"Headset pacing: period {now.displayPeriodMs:0.00} ms, missed {missed} of {waits + missed} headset frames, " +
+            // Each xrWaitFrame is one new image; each missed frame is a headset refresh that repeated one.
+            string s = $"Headset pacing: {Hz(now.displayPeriodMs)} Hz ({SourceName(LayerBridge.RefreshSource)}), the runtime paces the game at " +
+                       $"{Hz(now.appPeriodMs)} Hz, missed {missed} of {waits + missed} headset frames, " +
                        $"unsubmitted {now.unsubmitted - was.unsubmitted} of {submits} stereo frames, " +
                        $"blocked in OpenXR {Per(blockedWait + blockedEnd, ends)} ms (wait image {Per(blockedWait, ends)}, end frame {Per(blockedEnd, ends)})";
             ulong rtFrames = now.rtFrames - was.rtFrames;
@@ -93,11 +95,25 @@ namespace LiftoffStereo3D
         }
 
         private static string Per(double total, ulong count) => count > 0 ? (total / count).ToString("0.00") : "n/a";
+
+        private static string Hz(double periodMs) => periodMs > 0.0 ? (1000.0 / periodMs).ToString("0.00") : "n/a";
+
+        /// <summary>Where the headset's refresh rate came from, for the log.</summary>
+        public static string SourceName(RefreshSource source)
+        {
+            switch (source)
+            {
+                case RefreshSource.Runtime: return "from the runtime";
+                case RefreshSource.ShortestPeriod: return "shortest frame period seen; can read low";
+                default: return "unknown";
+            }
+        }
     }
 
     /// <summary>
     /// Unity's per-frame render and memory counters (both eyes and everything else together), for
-    /// the status log. Some read 0 in a release player; those are shown as n/a.
+    /// the status log. Some read 0 in a release player, and all read 0 while loading; a counter is
+    /// shown as n/a until it has read non-zero once this session.
     /// </summary>
     internal static class RenderCounters
     {
@@ -107,7 +123,7 @@ namespace LiftoffStereo3D
             public readonly ProfilerCategory Category;
             public ProfilerRecorder Recorder;
             public long Sum;
-            public bool LoggedZero;
+            public bool SeenNonZero;
 
             public Counter(string name, ProfilerCategory category)
             {
@@ -145,7 +161,10 @@ namespace LiftoffStereo3D
         {
             foreach (Counter c in all)
             {
-                if (c.Recorder.Valid) c.Sum += c.Recorder.LastValue;
+                if (!c.Recorder.Valid) continue;
+                long value = c.Recorder.LastValue;
+                c.Sum += value;
+                if (value != 0) c.SeenNonZero = true;
             }
         }
 
@@ -163,17 +182,8 @@ namespace LiftoffStereo3D
 
         private static string Average(Counter c, int frames) => Available(c) ? ((double)c.Sum / frames).ToString("0") : "n/a";
 
-        // A counter that stays 0 for a whole window is taken as not collected in this build.
-        private static bool Available(Counter c)
-        {
-            if (!c.Recorder.Valid) return false;
-            if (c.Sum != 0) return true;
-            if (!c.LoggedZero)
-            {
-                c.LoggedZero = true;
-                Plugin.Log.LogInfo($"Unity counter '{c.Name}' read 0 for a whole status window (not collected in this build?); shown as n/a.");
-            }
-            return false;
-        }
+        // Judged by the whole session, not one window: a loading screen reads 0 even where the
+        // counter works, and once it has worked a 0 is a real reading.
+        private static bool Available(Counter c) => c.Recorder.Valid && c.SeenNonZero;
     }
 }

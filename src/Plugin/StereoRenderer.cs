@@ -118,6 +118,7 @@ namespace LiftoffStereo3D
         {
             disabledForSession = true;
             RestoreSkippedCameras();
+            CheckpointMarkers.Release("stereo 3D is off for this session");
             MarkNextFrame(FrameKind.Mono);
             ReleaseTargets();
         }
@@ -214,6 +215,7 @@ namespace LiftoffStereo3D
                     // Clear it here, not only at submit: the game stops calling its submit when the
                     // goggles stop, and foliage would stay cut down in the 2D game.
                     SetStereoActive(false);
+                    CheckpointMarkers.Release("stereo isn't drawn");
                     return;
                 }
                 lastBlockReason = null;
@@ -223,6 +225,7 @@ namespace LiftoffStereo3D
                 EnsureTargets(width, height);
 
                 CollectEyeCameras();
+                CheckpointMarkers.Collect();
                 float half = Plugin.CameraSeparation * 0.5f;
                 RenderTexture previous = RenderTexture.active;
                 FrameStats.BeginEyes();
@@ -287,6 +290,7 @@ namespace LiftoffStereo3D
             if (eyesFrame != Time.frameCount || !haveTargets)
             {
                 SetStereoActive(false);
+                CheckpointMarkers.Release("stereo stopped");
                 MarkNextFrame(FrameKind.Mono);  // queued before the game's own submit events
                 return false;
             }
@@ -577,6 +581,7 @@ namespace LiftoffStereo3D
                     }
                     cam.targetTexture = into;
                     cam.aspect = aspect;
+                    if (moves && ReferenceEquals(cam, CheckpointMarkers.ReferenceCamera)) CheckpointMarkers.CaptureEye(cam, offset);
                     if (section != null) LoopProfiler.Begin(section);
                     cam.Render();
                     if (section != null) LoopProfiler.End(section);
@@ -591,6 +596,7 @@ namespace LiftoffStereo3D
                 }
             }
             if (!onHud) CopyToHud(target, hud);
+            CheckpointMarkers.Draw(hud);  // over the HUD, so the composited path carries them too
         }
 
         // The 3D image into the screen-sized texture the HUD draws on. When the HUD is composited over

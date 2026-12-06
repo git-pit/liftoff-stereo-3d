@@ -225,7 +225,7 @@ namespace LiftoffStereo3D
             lastLogFrame = frame;
             Log.LogInfo($"OpenXR layer: {status} | goggles {StereoRenderer.GogglesState()}, frames {seen} (+{seen - lastSeen}), " +
                         $"split {split} (+{split - lastSplit}), projection fallbacks {fallbacks}" +
-                        (ipd > 0f ? $", headset IPD {ipd * 1000f:0.0} mm" : "") + EyeSwapchainCounts() +
+                        (ipd > 0f ? $", headset IPD {ipd * 1000f:0.0} mm" : "") + EyeSwapchainCounts() + CheckpointMarkers.StatusText() +
                         $", game {fps:0} fps" + (StereoRenderer.StereoActive ? " (stereo)" : " (2D)") + " | " + FrameStats.Report() +
                         LiftoffStereo3D.BenchmarkAB.WindowLabel());
             string pacing = FrameStats.PacingReport();
@@ -291,6 +291,7 @@ namespace LiftoffStereo3D
         {
             XrResolution.RestoreForExit();
             LiftoffStereo3D.BenchmarkAB.Restore();
+            CheckpointMarkers.Release("plugin unloaded");
             StereoRenderer.ReleaseTargets();
         }
     }

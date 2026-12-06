@@ -9,9 +9,9 @@
 // All counts and times are cumulative since the layer loaded; the reader takes differences.
 struct LS3D_Stats {
     int32_t size;                // sizeof(LS3D_Stats) of the layer that filled it
-    double displayPeriodMs;      // latest predictedDisplayPeriod from xrWaitFrame (0 until known)
+    double displayPeriodMs;      // the headset's refresh period (0 until known); see refreshSource
     uint64_t waitFrames;         // xrWaitFrame calls (one per frame the game plugin submits)
-    uint64_t missedFrames;       // headset frames skipped between two xrWaitFrame display times
+    uint64_t missedFrames;       // headset frames that repeated the game's previous image
     uint64_t submits;            // stereo frames the plugin handed to the game plugin
     uint64_t endFrames;          // xrEndFrame calls with layers
     double blockedWaitImageMs;   // time inside the runtime's xrWaitSwapchainImage
@@ -28,8 +28,12 @@ struct LS3D_Stats {
     int32_t eyeSwapchainWidth;       // size of each eye swapchain, 0 while there are none
     int32_t eyeSwapchainHeight;
     int32_t eyeSwapchainFormat;      // their DXGI format (the game plugin's swapchain format)
+    double appPeriodMs;              // latest predictedDisplayPeriod: the interval the runtime paces the game at
+    int32_t refreshSource;           // where displayPeriodMs comes from: 0 unknown, 1 the runtime
+                                     // (XR_FB_display_refresh_rate), 2 the shortest appPeriodMs this session
 };
 
 static_assert(offsetof(LS3D_Stats, displayPeriodMs) == 8, "LS3D_Stats layout");
 static_assert(offsetof(LS3D_Stats, eyeSwapchainFrames) == 112, "LS3D_Stats layout");
-static_assert(sizeof(LS3D_Stats) == 144, "LS3D_Stats layout");
+static_assert(offsetof(LS3D_Stats, appPeriodMs) == 144, "LS3D_Stats layout");
+static_assert(sizeof(LS3D_Stats) == 160, "LS3D_Stats layout");

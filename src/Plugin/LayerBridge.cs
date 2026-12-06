@@ -196,8 +196,11 @@ namespace LiftoffStereo3D
         /// <summary>The statistics as of the last RefreshStats (cumulative since the layer loaded).</summary>
         public static LayerStats Stats => stats;
 
-        /// <summary>The headset's frame period in seconds, from OpenXR's xrWaitFrame; 0 until known.</summary>
+        /// <summary>The headset's refresh period in seconds; 0 until known. RefreshSource says where it came from.</summary>
         public static double DisplayPeriod => stats.displayPeriodMs / 1000.0;
+
+        /// <summary>Where DisplayPeriod came from (as of the last RefreshStats).</summary>
+        public static RefreshSource RefreshSource => (RefreshSource)stats.refreshSource;
 
         /// <summary>Whether the layer can show eye images from its own swapchains (as of the last RefreshStats).</summary>
         public static EyeSwapchainState EyeSwapchains => Loaded ? (EyeSwapchainState)stats.eyeSwapchainState : EyeSwapchainState.NoSession;
@@ -238,6 +241,18 @@ namespace LiftoffStereo3D
         public ulong unsubmitted;
         public ulong eyeSwapchainFrames, eyeSwapchainFallbacks;
         public int eyeSwapchainState, eyeSwapchainWidth, eyeSwapchainHeight, eyeSwapchainFormat;
+        public double appPeriodMs;
+        public int refreshSource;
+    }
+
+    /// <summary>Mirror of LS3D_Stats.refreshSource: where the headset's refresh period came from.</summary>
+    internal enum RefreshSource
+    {
+        Unknown = 0,
+        /// <summary>The runtime's XR_FB_display_refresh_rate.</summary>
+        Runtime = 1,
+        /// <summary>The shortest frame period the runtime reported this session (it paces the game, so this can read low).</summary>
+        ShortestPeriod = 2,
     }
 
     internal enum StereoLayerMode

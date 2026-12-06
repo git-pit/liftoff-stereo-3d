@@ -44,6 +44,10 @@ float g_eyeHalfIpd = 0.032f;
 DWORD g_endFrameSleepMs = 0;
 DWORD g_waitImageSleepMs = 0;
 XrFrameState g_nextFrameState = {XR_TYPE_FRAME_STATE, nullptr, 0, 0, 1};  // what the fake xrWaitFrame returns
+bool g_runtimeHasRefreshRate = true;      // the fake runtime offers XR_FB_display_refresh_rate
+bool g_refreshRateEnabled = false;        // the instance was created with it
+std::vector<std::string> g_instanceExtensions;  // what the last xrCreateInstance asked for
+int g_instanceCreations = 0;
 
 XrResult XRAPI_CALL Fake_xrEndFrame(XrSession session, const XrFrameEndInfo* info) {
     CHECK(session == kSession);
@@ -86,6 +90,12 @@ XrResult XRAPI_CALL Fake_xrWaitFrame(XrSession session, const XrFrameWaitInfo* i
     CHECK(session == kSession && info && info->type == XR_TYPE_FRAME_WAIT_INFO);
     CHECK(state && state->type == XR_TYPE_FRAME_STATE);
     *state = g_nextFrameState;
+    return XR_SUCCESS;
+}
+
+XrResult XRAPI_CALL Fake_xrGetDisplayRefreshRateFB(XrSession session, float* rate) {
+    CHECK(session == kSession && rate && g_refreshRateEnabled);
+    *rate = 120.0f;
     return XR_SUCCESS;
 }
 
@@ -211,13 +221,25 @@ XrResult XRAPI_CALL Fake_xrGetInstanceProcAddr(XrInstance, const char* name, PFN
             return XR_SUCCESS;
         }
     }
+    if (g_refreshRateEnabled && std::strcmp(name, "xrGetDisplayRefreshRateFB") == 0) {
+        *fn = reinterpret_cast<PFN_xrVoidFunction>(&Fake_xrGetDisplayRefreshRateFB);
+        return XR_SUCCESS;
+    }
     *fn = nullptr;
     return XR_ERROR_FUNCTION_UNSUPPORTED;
 }
 
-XrResult XRAPI_CALL Fake_xrCreateApiLayerInstance(const XrInstanceCreateInfo*, const XrApiLayerCreateInfo* info,
+// Like a runtime: refuses an instance asking for an extension it doesn't have.
+XrResult XRAPI_CALL Fake_xrCreateApiLayerInstance(const XrInstanceCreateInfo* create, const XrApiLayerCreateInfo* info,
                                                   XrInstance* instance) {
     CHECK(info->nextInfo == nullptr);  // the layer must strip itself from the chain
+    CHECK(create && create->type == XR_TYPE_INSTANCE_CREATE_INFO);
+    ++g_instanceCreations;
+    g_instanceExtensions.assign(create->enabledExtensionNames, create->enabledExtensionNames + create->enabledExtensionCount);
+    bool refreshRate = false;
+    for (const std::string& name : g_instanceExtensions) refreshRate = refreshRate || name == "XR_FB_display_refresh_rate";
+    if (refreshRate && !g_runtimeHasRefreshRate) return XR_ERROR_EXTENSION_NOT_PRESENT;
+    g_refreshRateEnabled = refreshRate;
     *instance = kInstance;
     return XR_SUCCESS;
 }
@@ -247,6 +269,27 @@ XrResult Submit(PFN_xrEndFrame endFrame, const XrCompositionLayerQuad& quad) {
 
 const XrCompositionLayerQuad& ReceivedQuad(size_t i) {
     return *reinterpret_cast<const XrCompositionLayerQuad*>(g_received[i].data());
+}
+
+// Creates the instance through the layer the way the game plugin does: asking for D3D11 only.
+XrResult CreateInstanceThroughLayer(const XrNegotiateApiLayerRequest& request, XrInstance* instance) {
+    XrApiLayerNextInfo next = {XR_LOADER_INTERFACE_STRUCT_API_LAYER_NEXT_INFO, XR_API_LAYER_NEXT_INFO_STRUCT_VERSION,
+                               sizeof(XrApiLayerNextInfo)};
+    std::strcpy(next.layerName, "XR_APILAYER_LIFTOFF_stereo3d");
+    next.nextGetInstanceProcAddr = &Fake_xrGetInstanceProcAddr;
+    next.nextCreateApiLayerInstance = &Fake_xrCreateApiLayerInstance;
+    next.next = nullptr;
+    XrApiLayerCreateInfo layerInfo = {};
+    layerInfo.structType = XR_LOADER_INTERFACE_STRUCT_API_LAYER_CREATE_INFO;
+    layerInfo.structVersion = XR_API_LAYER_CREATE_INFO_STRUCT_VERSION;
+    layerInfo.structSize = sizeof(XrApiLayerCreateInfo);
+    layerInfo.nextInfo = &next;
+    const char* const extensions[] = {"XR_KHR_D3D11_enable"};
+    XrInstanceCreateInfo create = {};
+    create.type = XR_TYPE_INSTANCE_CREATE_INFO;
+    create.enabledExtensionCount = 1;
+    create.enabledExtensionNames = extensions;
+    return request.createApiLayerInstance(&create, &layerInfo, instance);
 }
 
 typedef void (*PFN_GetStats)(LS3D_Stats*, int);
@@ -313,7 +356,7 @@ void TestWaitFrame(PFN_xrWaitFrame waitFrame, PFN_GetStats getStats) {
     WaitFrame(waitFrame, t + 2 * P, P, 1);
     WaitFrame(waitFrame, t + 4 * P, P, 1);  // one headset frame skipped
     LS3D_Stats after = ReadStats(getStats);
-    CHECK(Near((float)after.displayPeriodMs, 8.333333f));
+    CHECK(Near((float)after.displayPeriodMs, 8.333333f) && after.refreshSource == 1);  // the runtime's 120 Hz
     CHECK(after.waitFrames - before.waitFrames == 4);
     CHECK(after.missedFrames - before.missedFrames == 1);
 
@@ -324,6 +367,17 @@ void TestWaitFrame(PFN_xrWaitFrame waitFrame, PFN_GetStats getStats) {
     LS3D_Stats paused = ReadStats(getStats);
     CHECK(paused.missedFrames == after.missedFrames);
     CHECK(paused.waitFrames - after.waitFrames == 3);
+
+    // SteamVR on the 120 Hz PSVR2 with the game at 60 fps reported a 16.7 ms period and display
+    // times 16.7 ms apart: every other headset frame repeats the game's image, yet the counter read 0.
+    std::printf("xrWaitFrame: a runtime pacing the game at half the headset's rate counts every other headset frame as missed\n");
+    const XrTime t2 = t + 8 * P + 4000000000LL;
+    WaitFrame(waitFrame, t2, 2 * P, 1);
+    LS3D_Stats halfStart = ReadStats(getStats);
+    for (int i = 1; i <= 4; ++i) WaitFrame(waitFrame, t2 + i * 2 * P, 2 * P, 1);
+    LS3D_Stats half = ReadStats(getStats);
+    CHECK(half.missedFrames - halfStart.missedFrames == 4);
+    CHECK(Near((float)half.displayPeriodMs, 8.333333f) && Near((float)half.appPeriodMs, 16.666666f));
 }
 
 void TestRenderTiming(PFN_RenderEventAndData event, PFN_GetStats getStats, PFN_xrEndFrame endFrame,
@@ -670,6 +724,34 @@ void TestEyeSwapchains(const Layer& layer) {
     layer.renderEvent(kMono);
 }
 
+void TestRefreshRateFallback(const XrNegotiateApiLayerRequest& request, const Layer& layer, PFN_xrWaitFrame waitFrame) {
+    std::printf("instance creation: a runtime without XR_FB_display_refresh_rate gets the game's request unchanged\n");
+    g_runtimeHasRefreshRate = false;
+    int creations = g_instanceCreations;
+    XrInstance instance = nullptr;
+    CHECK(CreateInstanceThroughLayer(request, &instance) == XR_SUCCESS && instance == kInstance);
+    CHECK(g_instanceCreations - creations == 2);
+    CHECK(g_instanceExtensions.size() == 1 && g_instanceExtensions[0] == "XR_KHR_D3D11_enable");
+
+    std::printf("xrWaitFrame: without the runtime's refresh rate, the shortest period reported this session counts\n");
+    CreateD3D11Session(layer, g_device);
+    const XrDuration P = 8333333;
+    const XrTime t = 20000000000LL;
+    LS3D_Stats before = ReadStats(layer.getStats);
+    WaitFrame(waitFrame, t, 2 * P, 1);
+    WaitFrame(waitFrame, t + 2 * P, 2 * P, 1);  // nothing shorter seen yet: no way to tell a miss
+    LS3D_Stats slow = ReadStats(layer.getStats);
+    CHECK(slow.refreshSource == 2 && Near((float)slow.displayPeriodMs, 16.666666f));
+    CHECK(slow.missedFrames == before.missedFrames);
+    WaitFrame(waitFrame, t + 3 * P, P, 1);  // the game kept up for one frame
+    WaitFrame(waitFrame, t + 5 * P, 2 * P, 1);
+    LS3D_Stats after = ReadStats(layer.getStats);
+    CHECK(Near((float)after.displayPeriodMs, 8.333333f));
+    CHECK(after.missedFrames - before.missedFrames == 1);
+    CHECK(layer.destroySession(kSession) == XR_SUCCESS);
+    g_runtimeHasRefreshRate = true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -721,22 +803,15 @@ int main(int argc, char** argv) {
     CHECK(negotiate(&loaderInfo, "XR_APILAYER_other", &wrongName) != XR_SUCCESS);
     CHECK(isActive() == 0);
 
-    std::printf("instance creation\n");
-    XrApiLayerNextInfo next = {XR_LOADER_INTERFACE_STRUCT_API_LAYER_NEXT_INFO, XR_API_LAYER_NEXT_INFO_STRUCT_VERSION,
-                               sizeof(XrApiLayerNextInfo)};
-    std::strcpy(next.layerName, "XR_APILAYER_LIFTOFF_stereo3d");
-    next.nextGetInstanceProcAddr = &Fake_xrGetInstanceProcAddr;
-    next.nextCreateApiLayerInstance = &Fake_xrCreateApiLayerInstance;
-    next.next = nullptr;
-    XrApiLayerCreateInfo createInfo = {};
-    createInfo.structType = XR_LOADER_INTERFACE_STRUCT_API_LAYER_CREATE_INFO;
-    createInfo.structVersion = XR_API_LAYER_CREATE_INFO_STRUCT_VERSION;
-    createInfo.structSize = sizeof(XrApiLayerCreateInfo);
-    createInfo.nextInfo = &next;
+    std::printf("instance creation: the layer adds XR_FB_display_refresh_rate to the game's extensions\n");
     XrInstance instance = nullptr;
-    CHECK(request.createApiLayerInstance(nullptr, &createInfo, &instance) == XR_SUCCESS);
+    CHECK(CreateInstanceThroughLayer(request, &instance) == XR_SUCCESS);
     CHECK(instance == kInstance);
     CHECK(isActive() == 1);
+    CHECK(g_instanceCreations == 1 && g_instanceExtensions.size() == 2);
+    if (g_instanceExtensions.size() == 2)
+        CHECK(g_instanceExtensions[0] == "XR_KHR_D3D11_enable" &&
+              g_instanceExtensions[1] == "XR_FB_display_refresh_rate");
 
     PFN_xrVoidFunction fn = nullptr;
     CHECK(request.getInstanceProcAddr(instance, "xrEndFrame", &fn) == XR_SUCCESS);
@@ -877,6 +952,7 @@ int main(int argc, char** argv) {
     TestRenderTiming(renderEventAndData, getStats, endFrame, screen);
     TestBlockedTime(getStats, endFrame, waitImage, screen);
     TestStatsSize(getStats);
+    TestRefreshRateFallback(request, layer, waitFrame);  // last: it re-creates the instance without the extension
 
     char status[256];
     getStatus(status, sizeof(status));

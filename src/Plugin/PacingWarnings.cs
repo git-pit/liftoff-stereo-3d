@@ -23,7 +23,8 @@ namespace LiftoffStereo3D
             if (rate != loggedRate)
             {
                 loggedRate = rate;
-                Plugin.Log.LogInfo($"Headset refresh {rate:0.00} Hz (from OpenXR); game frame rate limit {Application.targetFrameRate} (-1 = none), " +
+                Plugin.Log.LogInfo($"Headset refresh {rate:0.00} Hz ({FrameStats.SourceName(LayerBridge.RefreshSource)}); " +
+                                   $"game frame rate limit {Application.targetFrameRate} (-1 = none), " +
                                    $"VSync count {QualitySettings.vSyncCount}, monitor {MonitorRate():0.##} Hz.");
             }
             CheckFrameLimit(rate);

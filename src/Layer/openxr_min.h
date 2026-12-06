@@ -39,6 +39,7 @@ typedef struct XrSwapchain_T* XrSwapchain;
 #define XR_ERROR_RUNTIME_FAILURE (-2)
 #define XR_ERROR_INITIALIZATION_FAILED (-6)
 #define XR_ERROR_FUNCTION_UNSUPPORTED (-7)
+#define XR_ERROR_EXTENSION_NOT_PRESENT (-9)
 #define XR_FAILED(r) ((r) < 0)
 
 #define XR_MAKE_VERSION(major, minor, patch) \
@@ -48,6 +49,7 @@ typedef struct XrSwapchain_T* XrSwapchain;
 
 typedef enum XrStructureType {
     XR_TYPE_UNKNOWN = 0,
+    XR_TYPE_INSTANCE_CREATE_INFO = 3,
     XR_TYPE_VIEW_LOCATE_INFO = 6,
     XR_TYPE_VIEW = 7,
     XR_TYPE_SESSION_CREATE_INFO = 8,
@@ -241,7 +243,24 @@ typedef struct XrSwapchainImageReleaseInfo {
     const void* next;
 } XrSwapchainImageReleaseInfo;
 
-struct XrInstanceCreateInfo;  // passed through untouched
+typedef struct XrApplicationInfo {
+    char applicationName[128];
+    uint32_t applicationVersion;
+    char engineName[128];
+    uint32_t engineVersion;
+    XrVersion apiVersion;
+} XrApplicationInfo;
+
+typedef struct XrInstanceCreateInfo {
+    XrStructureType type;
+    const void* next;
+    XrFlags64 createFlags;
+    XrApplicationInfo applicationInfo;
+    uint32_t enabledApiLayerCount;
+    const char* const* enabledApiLayerNames;
+    uint32_t enabledExtensionCount;
+    const char* const* enabledExtensionNames;
+} XrInstanceCreateInfo;
 
 typedef void(XRAPI_PTR* PFN_xrVoidFunction)(void);
 typedef XrResult(XRAPI_PTR* PFN_xrGetInstanceProcAddr)(XrInstance instance, const char* name, PFN_xrVoidFunction* function);
@@ -266,6 +285,8 @@ typedef XrResult(XRAPI_PTR* PFN_xrAcquireSwapchainImage)(XrSwapchain swapchain,
                                                          uint32_t* index);
 typedef XrResult(XRAPI_PTR* PFN_xrReleaseSwapchainImage)(XrSwapchain swapchain,
                                                          const XrSwapchainImageReleaseInfo* releaseInfo);
+// XR_FB_display_refresh_rate
+typedef XrResult(XRAPI_PTR* PFN_xrGetDisplayRefreshRateFB)(XrSession session, float* displayRefreshRate);
 
 // ---- loader_interfaces.h ----
 
@@ -344,3 +365,6 @@ static_assert(sizeof(XrSwapchainCreateInfo) == 64, "XrSwapchainCreateInfo layout
 static_assert(offsetof(XrSwapchainCreateInfo, format) == 32, "XrSwapchainCreateInfo layout");
 static_assert(sizeof(XrSwapchainImageD3D11KHR) == 24, "XrSwapchainImageD3D11KHR layout");
 static_assert(offsetof(XrApiLayerCreateInfo, nextInfo) == 536, "XrApiLayerCreateInfo layout");
+static_assert(sizeof(XrApplicationInfo) == 272, "XrApplicationInfo layout");
+static_assert(offsetof(XrInstanceCreateInfo, enabledExtensionNames) == 320, "XrInstanceCreateInfo layout");
+static_assert(sizeof(XrInstanceCreateInfo) == 328, "XrInstanceCreateInfo layout");
