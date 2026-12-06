@@ -5,7 +5,7 @@
 .EXAMPLE
   .\build.ps1             # build and test into .\dist
   .\build.ps1 -Install    # build, test, then install BepInEx and the plugin into the game
-  .\build.ps1 -Uninstall  # remove the plugin and BepInEx from the game
+  .\build.ps1 -Uninstall  # remove the plugin, and BepInEx if no other mod uses it, from the game
 #>
 param(
     [switch]$Install,
@@ -23,24 +23,37 @@ $bepinexFiles = @('winhttp.dll', 'doorstop_config.ini', '.doorstop_version', 'ch
 $bootConfig = Join-Path $GameDir 'Liftoff_Data\boot.config'
 $graphicsJobsLine = 'gfx-enable-gfx-jobs=1'
 
+# Checked for -Uninstall too, so a wrong -GameDir can't delete another game's BepInEx.
+if (-not (Test-Path (Join-Path $managed 'Assembly-CSharp.dll'))) { throw "Liftoff not found at $GameDir (use -GameDir)." }
+
 if ($Uninstall) {
     if (Get-Process Liftoff -ErrorAction SilentlyContinue) { throw 'Close Liftoff first.' }
-    if (Test-Path $pluginInstallDir) { Remove-Item -Recurse -Force $pluginInstallDir }
-    foreach ($f in $bepinexFiles) {
-        $p = Join-Path $GameDir $f
-        if (Test-Path $p) { Remove-Item -Force $p }
-    }
     $gameBepInEx = Join-Path $GameDir 'BepInEx'
-    if (Test-Path $gameBepInEx) { Remove-Item -Recurse -Force $gameBepInEx }
+    $ours = @($pluginInstallDir, (Join-Path $gameBepInEx 'config\local.liftoff.stereo3d.cfg'), (Join-Path $gameBepInEx 'stereo3d-snapshot.png'))
+    foreach ($p in $ours) {
+        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force }
+    }
+    # BepInEx itself goes only if no other mod still uses it (their files and configs would go with it).
+    $modDirs = @('plugins', 'patchers') | ForEach-Object { Join-Path $gameBepInEx $_ } | Where-Object { Test-Path -LiteralPath $_ }
+    $otherMods = @($modDirs | ForEach-Object { Get-ChildItem -LiteralPath $_ -Recurse -File -Force })
+    if ($otherMods.Count -eq 0) {
+        foreach ($f in $bepinexFiles) {
+            $p = Join-Path $GameDir $f
+            if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
+        }
+        if (Test-Path -LiteralPath $gameBepInEx) { Remove-Item -LiteralPath $gameBepInEx -Recurse -Force }
+        $removed = 'Liftoff Stereo 3D and BepInEx'
+    } else {
+        Write-Host "Other BepInEx mods found in $gameBepInEx ($($otherMods.Count) files); BepInEx stays installed."
+        $removed = 'Liftoff Stereo 3D'
+    }
     if (Test-Path $bootConfig) {
         $lines = @(Get-Content $bootConfig | Where-Object { $_ -ne $graphicsJobsLine })
         [System.IO.File]::WriteAllLines($bootConfig, [string[]]$lines)
     }
-    Write-Host 'Removed Liftoff Stereo 3D and BepInEx from the game, and switched graphics jobs back off.'
+    Write-Host "Removed $removed from the game, and switched graphics jobs back off."
     return
 }
-
-if (-not (Test-Path (Join-Path $managed 'Assembly-CSharp.dll'))) { throw "Liftoff not found at $GameDir (use -GameDir)." }
 
 $dist = Join-Path $root 'dist\LiftoffStereo3D'
 $buildDir = Join-Path $root 'build'
@@ -103,9 +116,13 @@ if ($Install) {
     Copy-Item -Force (Join-Path $dist '*') $pluginInstallDir
     if (Test-Path $bootConfig) {
         $lines = @(Get-Content $bootConfig)
-        if ($lines -notcontains $graphicsJobsLine) {
+        $jobsLines = @($lines | Where-Object { $_ -match '^gfx-enable-gfx-jobs=' })
+        if ($jobsLines.Count -eq 0) {
             [System.IO.File]::WriteAllLines($bootConfig, [string[]]($lines + $graphicsJobsLine))
             Write-Host 'Enabled Unity graphics jobs in Liftoff_Data\boot.config.'
+        } elseif ($jobsLines -notcontains $graphicsJobsLine) {
+            # A second, conflicting key would leave the result up to Unity's parser.
+            Write-Warning "$bootConfig sets graphics jobs itself ($($jobsLines -join ', ')); left unchanged. Stereo 3D needs $graphicsJobsLine for 90 fps."
         }
     } else {
         Write-Warning "$bootConfig not found; graphics jobs stay off and stereo 3D will need lower detail for 90 fps."

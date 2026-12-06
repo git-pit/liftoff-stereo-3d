@@ -77,7 +77,7 @@ namespace LiftoffStereo3D
                     new AcceptableValueRange<float>(0f, 1000f)));
             EyeShadowCascades = Config.Bind("Performance", "EyeShadowCascades", 0,
                 new ConfigDescription("Shadow cascades in the headset only (1, 2 or 4); 0 keeps the game's. Fewer cascades draw the shadow casters fewer times per eye.",
-                    new AcceptableValueRange<int>(0, 4)));
+                    new AcceptableValueList<int>(0, 1, 2, 4)));
             EyeLodBias = Config.Bind("Performance", "EyeLodBias", 0f,
                 new ConfigDescription("Level of detail bias in the headset only; lower values switch to simpler models sooner. 0 keeps the game's, " +
                                       "or uses 0.5 when Unity graphics jobs are off (see the log).",
@@ -115,7 +115,7 @@ namespace LiftoffStereo3D
             else Log.LogError("Stereo 3D is unavailable: " + LayerBridge.LoadError);
 
             var harmony = new Harmony(Guid);
-            harmony.PatchAll(typeof(XrMenuToggle));
+            PatchMenu(harmony);
             if (GogglesHook.Install(harmony))
             {
                 QueuedDrawReplay.Install(harmony);
@@ -123,6 +123,20 @@ namespace LiftoffStereo3D
             }
             LiftoffStereo3D.BenchmarkFlight.Install();
             if (ProfileMainThread.Value) LoopProfiler.Install();
+        }
+
+        // The menu methods are found by name; if a game update renames them, stereo still works
+        // from the config file, so the rest of the plugin must still load.
+        private static void PatchMenu(Harmony harmony)
+        {
+            try
+            {
+                harmony.PatchAll(typeof(XrMenuToggle));
+            }
+            catch (System.Exception e)
+            {
+                Log.LogError("Could not add the Stereoscopic 3D toggle to the XR goggles menu (game update?); use Enabled in the config file. " + e);
+            }
         }
 
         private void Update()
@@ -166,28 +180,32 @@ namespace LiftoffStereo3D
 
         private float nextConfigCheck;
         private System.DateTime configWriteTime;
+        private System.DateTime? failedWriteTime;
 
-        // Picks up edits to the config file made while the game runs (e.g. EyeResolution).
+        // Picks up edits to the config file made while the game runs (e.g. EyeResolution). A failed
+        // load (the editor still writing, or a delete-and-rename save) is retried at the next check,
+        // with one warning per failing write time.
         private void ReloadConfigIfEdited()
         {
             if (Time.unscaledTime < nextConfigCheck) return;
             nextConfigCheck = Time.unscaledTime + 2f;
+            System.DateTime written = default(System.DateTime);
             try
             {
-                System.DateTime written = File.GetLastWriteTimeUtc(Config.ConfigFilePath);
+                written = File.GetLastWriteTimeUtc(Config.ConfigFilePath);
                 if (configWriteTime == default(System.DateTime)) { configWriteTime = written; return; }
                 if (written == configWriteTime) return;
-                configWriteTime = written;
                 bool saveOnSet = Config.SaveOnConfigSet;
-                Config.SaveOnConfigSet = false;
-                Config.Reload();
-                Config.SaveOnConfigSet = saveOnSet;
+                Config.SaveOnConfigSet = false;  // keep the reload from rewriting the file entry by entry
+                try { Config.Reload(); }
+                finally { Config.SaveOnConfigSet = saveOnSet; }  // or in-game changes would never be saved again
                 configWriteTime = File.GetLastWriteTimeUtc(Config.ConfigFilePath);
                 Log.LogInfo($"Reloaded the config file: effect {EffectStrength.Value:0}%, eye resolution {EyeResolution.Value:0}%, skip monitor render {SkipMonitorRender.Value}.");
             }
             catch (System.Exception e)
             {
-                Log.LogWarning("Could not reload the config file: " + e.Message);
+                if (written != failedWriteTime) Log.LogWarning("Could not reload the config file: " + e.Message);
+                failedWriteTime = written;
             }
         }
 

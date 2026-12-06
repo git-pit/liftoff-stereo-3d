@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Reflection;
 using HarmonyLib;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace LiftoffStereo3D
 {
@@ -10,12 +11,20 @@ namespace LiftoffStereo3D
     /// The game draws its terrain foliage (grass, straw, ...) with Graphics.RenderMeshPrimitives,
     /// queued once per frame for the flight camera. Unity hands such queued draws to the first render
     /// of that camera and then drops them, so only the first eye would show foliage. This records
-    /// the calls made during the frame and queues them again before the second eye renders.
+    /// the calls queued for a screen camera during the frame and queues them again before the second
+    /// eye renders.
     /// </summary>
     internal static class QueuedDrawReplay
     {
-        private static MethodInfo target;
-        private static readonly List<object[]> calls = new List<object[]>();
+        private struct QueuedDraw
+        {
+            public RenderParams Params;
+            public Mesh Mesh;
+            public int Submesh;
+            public int Count;
+        }
+
+        private static readonly List<QueuedDraw> calls = new List<QueuedDraw>();
         private static int recordedFrame = -1;
         private static bool replaying;
         private static bool installed;
@@ -25,6 +34,7 @@ namespace LiftoffStereo3D
 
         public static void Install(Harmony harmony)
         {
+            MethodInfo target = null;
             foreach (MethodInfo method in typeof(Graphics).GetMethods(BindingFlags.Public | BindingFlags.Static))
             {
                 if (method.Name != "RenderMeshPrimitives" || method.IsGenericMethod) continue;
@@ -51,9 +61,10 @@ namespace LiftoffStereo3D
         /// EyeFoliageShadows make each of those draws cheaper. The call is recorded here, after the
         /// changes, so the second eye gets exactly the same foliage as the first.
         /// By-ref index parameters, because HarmonyX neither writes __args changes back to the call
-        /// nor shows a postfix the prefix's changes.
+        /// nor shows a postfix the prefix's changes; and no __args, which HarmonyX would allocate on
+        /// every call.
         /// </summary>
-        private static void AdjustPrefix(ref RenderParams __0, ref int __3, object[] __args, out UnityEngine.Rendering.ShadowCastingMode __state)
+        private static void AdjustPrefix(ref RenderParams __0, Mesh __1, int __2, ref int __3, out ShadowCastingMode __state)
         {
             __state = __0.shadowCastingMode;
             if (replaying || failed || !StereoRenderer.RecordQueuedDraws) return;
@@ -61,21 +72,11 @@ namespace LiftoffStereo3D
             {
                 if (StereoRenderer.StereoActive)
                 {
-                    if (!Plugin.EyeFoliageShadows.Value) __0.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                    if (!Plugin.EyeFoliageShadows.Value) __0.shadowCastingMode = ShadowCastingMode.Off;
                     float density = Plugin.EyeFoliageDensity.Value;
                     if (density < 100f && __3 > 1) __3 = Mathf.Max(1, Mathf.RoundToInt(__3 * density / 100f));
                 }
-
-                int frame = Time.frameCount;
-                if (frame != recordedFrame)
-                {
-                    calls.Clear();
-                    recordedFrame = frame;
-                }
-                var args = (object[])__args.Clone();
-                args[0] = __0;  // RenderParams is a struct: boxed by value
-                args[3] = __3;
-                calls.Add(args);
+                if (IsUsedUpByFirstEye(__0.camera)) Record(__0, __1, __2, __3);
             }
             catch (Exception e)
             {
@@ -84,8 +85,24 @@ namespace LiftoffStereo3D
             }
         }
 
+        // Only draws queued for a screen camera are dropped after its first render. Draws for no
+        // camera are drawn by every render anyway (both eyes), and draws for a render-texture camera
+        // aren't drawn by the eyes at all: replaying either would draw them twice.
+        private static bool IsUsedUpByFirstEye(Camera camera) => camera != null && camera.targetTexture == null;
+
+        private static void Record(in RenderParams rp, Mesh mesh, int submesh, int count)
+        {
+            int frame = Time.frameCount;
+            if (frame != recordedFrame)
+            {
+                calls.Clear();
+                recordedFrame = frame;
+            }
+            calls.Add(new QueuedDraw { Params = rp, Mesh = mesh, Submesh = submesh, Count = count });
+        }
+
         // __0 is the game's own RenderParams (passed with 'in'): put its shadow setting back.
-        private static void RestorePostfix(ref RenderParams __0, UnityEngine.Rendering.ShadowCastingMode __state)
+        private static void RestorePostfix(ref RenderParams __0, ShadowCastingMode __state)
         {
             __0.shadowCastingMode = __state;
         }
@@ -94,14 +111,14 @@ namespace LiftoffStereo3D
         public static void Replay()
         {
             if (recordedFrame != Time.frameCount || calls.Count == 0) return;
-            replaying = true;
+            replaying = true;  // the replayed calls pass through AdjustPrefix too; don't record them again
             try
             {
-                foreach (object[] args in calls)
+                for (int i = 0; i < calls.Count; i++)
                 {
-                    var rp = (RenderParams)args[0];
-                    if ((Mesh)args[1] == null || rp.material == null) continue;
-                    target.Invoke(null, args);
+                    QueuedDraw d = calls[i];
+                    if (d.Mesh == null || d.Params.material == null) continue;
+                    Graphics.RenderMeshPrimitives(in d.Params, d.Mesh, d.Submesh, d.Count);
                 }
             }
             catch (Exception e)
@@ -115,5 +132,11 @@ namespace LiftoffStereo3D
                 replaying = false;
             }
         }
+
+        /// <summary>
+        /// Drops the frame's recorded draws, so a static list doesn't keep an unloaded level's
+        /// meshes and materials alive.
+        /// </summary>
+        public static void Clear() => calls.Clear();
     }
 }

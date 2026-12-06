@@ -16,7 +16,9 @@ This builds both parts, runs the layer tests, and copies BepInEx 5.4.23.5 plus t
 game folder (an existing `BepInEx.cfg` is kept; it needs `HideManagerGameObject = true`).
 It also adds `gfx-enable-gfx-jobs=1` to `Liftoff_Data\boot.config`, which turns on Unity graphics
 jobs: render work moves off the main thread, and stereo needs that for 90 fps (see Performance).
-`.\build.ps1 -Uninstall` removes BepInEx and the mod from the game again, along with that line.
+`.\build.ps1 -Uninstall` removes the mod (with its config and snapshot) and that line from the game
+again, and BepInEx too unless other BepInEx mods are installed. If `boot.config` already sets
+`gfx-enable-gfx-jobs` to another value, `-Install` leaves it alone and warns.
 A Steam "verify game files" check may restore the original `boot.config`; run `-Install` again
 after one.
 

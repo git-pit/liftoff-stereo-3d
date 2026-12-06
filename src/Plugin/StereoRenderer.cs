@@ -14,14 +14,16 @@ namespace LiftoffStereo3D
     ///
     /// The game plugin keeps one swapchain the size of the game screen, so both eyes are packed
     /// into a frame of that size, each squeezed to half width; the OpenXR layer stretches each half
-    /// back over the screen for its eye. Both eyes are rendered the same way: the game's own
-    /// camera stack (flight camera with its lens effect, then the HUD camera), moved half the
-    /// camera separation to the left or right, straight into a half-width target.
+    /// back over the screen for its eye. Both eyes are rendered the same way: the game's own 3D
+    /// cameras (flight camera with its lens effect), moved half the camera separation to the left
+    /// or right, into an eye target of half the frame's width and height; that image is upscaled
+    /// into a screen-sized texture and the fixed HUD camera drawn on top, so the HUD lays out as on
+    /// the monitor. At submit, each eye's screen-sized image is squeezed into its half of the frame.
     ///
     /// The eyes are rendered inside the frame, in a player loop pass just before Unity renders the
     /// cameras, because foliage and other meshes queued with Graphics.RenderMesh* during the frame
     /// are only drawn by renders in that frame. While stereo is drawn, the game's normal render
-    /// for the monitor can be reduced to almost nothing (cameras cull everything); the monitor
+    /// for the monitor can be skipped by switching its cameras off for that frame; the monitor
     /// then shows the left eye instead.
     ///
     /// Every frame submitted to the goggles is marked stereo or mono with a render event queued
@@ -50,7 +52,7 @@ namespace LiftoffStereo3D
         private static IntPtr gogglesRenderEventFunc = IntPtr.Zero;
         private static CommandBuffer commands;
 
-        private static int screenWidth, screenHeight, renderScalePercent;
+        private static int screenWidth, screenHeight, renderScalePercent, renderMsaa;
         private static int frameWidth, frameHeight, eyeWidth;    // stereo frame, and one eye's half of it
         private static int renderWidth, renderHeight;            // eye render resolution
         private static RenderTexture leftTarget, rightTarget;    // eye camera renders, with depth and MSAA
@@ -62,7 +64,8 @@ namespace LiftoffStereo3D
         private static Camera[] cameraBuffer = new Camera[16];
         private static readonly List<Camera> eyeCameras = new List<Camera>();
         private static readonly List<Camera> skippedCameras = new List<Camera>();
-        private static string lastCameraSignature = "";
+        private static readonly List<int> loggedCameraIds = new List<int>();
+        private static readonly ByDepth byDepth = new ByDepth();
 
         private static FlightCameraController flightCameraController;
         private static float nextFlightLookup;
@@ -91,10 +94,12 @@ namespace LiftoffStereo3D
         public static void DisableForSession()
         {
             disabledForSession = true;
-            RestoreCulledCameras();
+            RestoreSkippedCameras();
             MarkNextFrame(false);
             ReleaseTargets();
         }
+
+        private const string GogglesNotShowing = "the XR goggles aren't showing the game";
 
         /// <summary>Why stereo can't be drawn at all right now, or null when it can.</summary>
         public static string BlockReason()
@@ -102,7 +107,13 @@ namespace LiftoffStereo3D
             if (disabledForSession) return "it failed earlier this session";
             if (!Plugin.StereoEnabled.Value) return "the toggle is off";
             if (!LayerBridge.Loaded) return "the OpenXR layer didn't load: " + LayerBridge.LoadError;
-            if (!LayerBridge.Active) return "the XR goggles were started before the OpenXR layer was set up; switch XR goggles off and on";
+            // The layer becomes active with the game's first OpenXR instance; with none yet (Idle,
+            // e.g. at game start) nothing was started too early.
+            if (!LayerBridge.Active)
+            {
+                return GogglesState() == "Idle" ? GogglesNotShowing
+                    : "the XR goggles were started before the OpenXR layer was set up; switch XR goggles off and on";
+            }
             if (SystemInfo.copyTextureSupport == CopyTextureSupport.None) return "this GPU can't copy between textures";
             return null;
         }
@@ -151,7 +162,7 @@ namespace LiftoffStereo3D
                 var systems = new List<PlayerLoopSystem>(phase.subSystemList);
                 int index = systems.FindIndex(sys => sys.type == typeof(PostLateUpdate.FinishFrameRendering));
                 if (index < 0) break;
-                systems.Insert(index + 1, new PlayerLoopSystem { type = typeof(LiftoffStereoRestorePass), updateDelegate = RestoreCulledCameras });
+                systems.Insert(index + 1, new PlayerLoopSystem { type = typeof(LiftoffStereoRestorePass), updateDelegate = RestoreSkippedCameras });
                 systems.Insert(index, new PlayerLoopSystem { type = typeof(LiftoffStereoEyePass), updateDelegate = EyePass });
                 phase.subSystemList = systems.ToArray();
                 root.subSystemList[i] = phase;
@@ -169,7 +180,7 @@ namespace LiftoffStereo3D
             try
             {
                 string blocked = BlockReason() ?? FlatReason();
-                if (blocked == null && GetGogglesState() != GogglesRunning) blocked = "the XR goggles aren't showing the game";
+                if (blocked == null && GetGogglesState() != GogglesRunning) blocked = GogglesNotShowing;
                 if (blocked != null)
                 {
                     if (Plugin.StereoEnabled.Value && blocked != lastBlockReason)
@@ -177,6 +188,9 @@ namespace LiftoffStereo3D
                         Plugin.Log.LogInfo("Stereo 3D is on but not drawn: " + blocked + ".");
                     }
                     lastBlockReason = blocked;
+                    // Clear it here, not only at submit: the game stops calling its submit when the
+                    // goggles stop, and foliage would stay cut down in the 2D game.
+                    SetStereoActive(false);
                     return;
                 }
                 lastBlockReason = null;
@@ -189,9 +203,9 @@ namespace LiftoffStereo3D
                 float half = Plugin.CameraSeparation * 0.5f;
                 RenderTexture previous = RenderTexture.active;
                 FrameStats.BeginEyes();
-                DisableEyeEffects();
                 try
                 {
+                    DisableEyeEffects();  // inside the try: RestoreEyeEffects undoes whatever part of it was applied
                     RenderEye(leftTarget, leftHud, -half);
                     LoopProfiler.Begin("foliage replay");
                     QueuedDrawReplay.Replay();  // foliage queued for the flight camera was used up by the first eye
@@ -214,6 +228,10 @@ namespace LiftoffStereo3D
                 Plugin.Log.LogError("Rendering the eyes failed; switching stereo 3D off for this session. " + e);
                 DisableForSession();
             }
+            finally
+            {
+                QueuedDrawReplay.Clear();  // everything recorded this frame has been replayed or isn't needed
+            }
         }
 
         // The game's own render for the monitor is skipped: its cameras are switched off while Unity
@@ -227,7 +245,7 @@ namespace LiftoffStereo3D
             }
         }
 
-        private static void RestoreCulledCameras()
+        private static void RestoreSkippedCameras()
         {
             foreach (Camera cam in skippedCameras)
             {
@@ -331,11 +349,18 @@ namespace LiftoffStereo3D
                 if (cam == null || cam.targetTexture != null || cam.cameraType != CameraType.Game || !cam.isActiveAndEnabled) continue;
                 eyeCameras.Add(cam);
             }
-            eyeCameras.Sort((a, b) => a.depth.CompareTo(b.depth));
+            eyeCameras.Sort(byDepth);
             LogCamerasIfChanged();
         }
 
+        // A cached comparer: List.Sort(Comparison) wraps the delegate in a new object on every call.
+        private sealed class ByDepth : IComparer<Camera>
+        {
+            public int Compare(Camera a, Camera b) => a.depth.CompareTo(b.depth);
+        }
+
         private static readonly List<Behaviour> disabledEffects = new List<Behaviour>();
+        private static readonly List<Behaviour> effectBuffer = new List<Behaviour>();
         private static string effectsOffSetting;
         private static readonly HashSet<string> effectsOff = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -375,13 +400,15 @@ namespace LiftoffStereo3D
             if (effectsOff.Count == 0) return;
             foreach (Camera cam in eyeCameras)
             {
-                foreach (Behaviour b in cam.GetComponents<Behaviour>())
+                cam.GetComponents(effectBuffer);  // fills the reused list: no array per camera per frame
+                foreach (Behaviour b in effectBuffer)
                 {
                     if (b == null || b == cam || !b.enabled || !effectsOff.Contains(b.GetType().Name)) continue;
                     b.enabled = false;
                     disabledEffects.Add(b);
                 }
             }
+            effectBuffer.Clear();
         }
 
         private static float savedShadowDistance = -1f, savedCascades = -1f, savedLodBias = -1f;
@@ -459,8 +486,8 @@ namespace LiftoffStereo3D
                 Transform t = cam.transform;
                 Vector3 localPosition = t.localPosition;
                 RenderTexture oldTarget = cam.targetTexture;
-                // The target is narrower than the screen: keep the screen's aspect ratio so the image
-                // comes out squeezed to half width, as the stereo frame needs it.
+                // Read before the target is set, so this is the screen's aspect ratio. It is kept: the
+                // eye target matches it only to rounding, and the HUD texture must match the monitor exactly.
                 float aspect = cam.aspect;
                 bool occlusion = cam.useOcclusionCulling;
                 float farClip = cam.farClipPlane;
@@ -484,7 +511,7 @@ namespace LiftoffStereo3D
                 finally
                 {
                     cam.targetTexture = oldTarget;
-                    cam.ResetAspect();
+                    cam.ResetAspect();  // the game never sets these cameras' aspect itself
                     cam.useOcclusionCulling = occlusion;
                     cam.farClipPlane = farClip;
                     t.localPosition = localPosition;
@@ -493,15 +520,21 @@ namespace LiftoffStereo3D
             if (!onHud) Graphics.Blit(target, hud);
         }
 
+        // Compares instance ids in place: runs every eye-pass frame, so it must not allocate.
+        private static bool CamerasChanged()
+        {
+            bool same = loggedCameraIds.Count == eyeCameras.Count;
+            for (int i = 0; same && i < eyeCameras.Count; i++) same = loggedCameraIds[i] == eyeCameras[i].GetInstanceID();
+            if (same) return false;
+            loggedCameraIds.Clear();
+            foreach (Camera cam in eyeCameras) loggedCameraIds.Add(cam.GetInstanceID());
+            return true;
+        }
+
         private static void LogCamerasIfChanged()
         {
+            if (!CamerasChanged()) return;
             var sb = new StringBuilder();
-            foreach (Camera cam in eyeCameras) sb.Append(cam.GetInstanceID()).Append(',');
-            string signature = sb.ToString();
-            if (signature == lastCameraSignature) return;
-            lastCameraSignature = signature;
-
-            sb.Length = 0;
             sb.Append("Eyes render ").Append(eyeCameras.Count).Append(" camera(s):");
             foreach (Camera cam in eyeCameras)
             {
@@ -514,11 +547,14 @@ namespace LiftoffStereo3D
             }
             sb.Append($"\n  quality '{QualitySettings.names[QualitySettings.GetQualityLevel()]}': shadows {QualitySettings.shadows} {QualitySettings.shadowResolution}, " +
                       $"{QualitySettings.shadowCascades} cascades, distance {QualitySettings.shadowDistance:0} m, LOD bias {QualitySettings.lodBias:0.##}, pixel lights {QualitySettings.pixelLightCount}");
+            // With the monitor render skipped, the left eye is blitted to the monitor after the overlay
+            // canvases have drawn, so they show nowhere.
+            string overlayNote = Plugin.SkipMonitorRender.Value ? "(not shown while stereo is drawn)" : "(monitor only, not in the headset)";
             foreach (Canvas canvas in UnityEngine.Object.FindObjectsOfType<Canvas>())
             {
                 if (canvas.isRootCanvas && canvas.renderMode == RenderMode.ScreenSpaceOverlay && canvas.isActiveAndEnabled)
                 {
-                    sb.Append($"\n  overlay canvas '{canvas.name}' (monitor only, not in the headset)");
+                    sb.Append($"\n  overlay canvas '{canvas.name}' {overlayNote}");
                 }
             }
             Plugin.Log.LogInfo(sb.ToString());
@@ -533,32 +569,48 @@ namespace LiftoffStereo3D
             else Plugin.Log.LogInfo("No stereo frame to save: stereo 3D isn't being drawn right now.");
         }
 
+        // A diagnostics key: a failure (e.g. the old PNG locked by an image viewer) only logs a
+        // warning, instead of reaching the submit hook, which would switch stereo off.
         private static void SaveSnapshot()
         {
-            int w = stereoFrame.width, h = stereoFrame.height;
-            var tex = new Texture2D(w, h, TextureFormat.RGBA32, false, false);
-            RenderTexture.active = stereoFrame;
-            tex.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
-            // ReadPixels shows the frame upside down compared with the headset; flip it back so the
-            // snapshot looks like what the headset shows.
-            if (!flipVertically)
+            Texture2D tex = null;
+            try
             {
-                Color32[] pixels = tex.GetPixels32();
-                var row = new Color32[w];
-                for (int y = 0; y < h / 2; y++)
-                {
-                    int top = y * w, bottom = (h - 1 - y) * w;
-                    Array.Copy(pixels, top, row, 0, w);
-                    Array.Copy(pixels, bottom, pixels, top, w);
-                    Array.Copy(row, 0, pixels, bottom, w);
-                }
-                tex.SetPixels32(pixels);
+                int w = stereoFrame.width, h = stereoFrame.height;
+                tex = new Texture2D(w, h, TextureFormat.RGBA32, false, false);
+                RenderTexture.active = stereoFrame;
+                tex.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
+                // ReadPixels shows the frame upside down compared with the headset; flip it back so the
+                // snapshot looks like what the headset shows.
+                if (!flipVertically) FlipRows(tex);
+                tex.Apply(false);
+                string path = System.IO.Path.Combine(BepInEx.Paths.BepInExRootPath, "stereo3d-snapshot.png");
+                System.IO.File.WriteAllBytes(path, ImageConversion.EncodeToPNG(tex));
+                Plugin.Log.LogInfo($"Saved the stereo frame ({w}x{h}, left eye | right eye) to {path}.");
             }
-            tex.Apply(false);
-            string path = System.IO.Path.Combine(BepInEx.Paths.BepInExRootPath, "stereo3d-snapshot.png");
-            System.IO.File.WriteAllBytes(path, ImageConversion.EncodeToPNG(tex));
-            UnityEngine.Object.Destroy(tex);
-            Plugin.Log.LogInfo($"Saved the stereo frame ({w}x{h}, left eye | right eye) to {path}.");
+            catch (Exception e)
+            {
+                Plugin.Log.LogWarning("Could not save the stereo snapshot: " + e.Message);
+            }
+            finally
+            {
+                if (tex != null) UnityEngine.Object.Destroy(tex);
+            }
+        }
+
+        private static void FlipRows(Texture2D tex)
+        {
+            int w = tex.width, h = tex.height;
+            Color32[] pixels = tex.GetPixels32();
+            var row = new Color32[w];
+            for (int y = 0; y < h / 2; y++)
+            {
+                int top = y * w, bottom = (h - 1 - y) * w;
+                Array.Copy(pixels, top, row, 0, w);
+                Array.Copy(pixels, bottom, pixels, top, w);
+                Array.Copy(row, 0, pixels, bottom, w);
+            }
+            tex.SetPixels32(pixels);
         }
 
         // ---- render targets ----
@@ -566,8 +618,10 @@ namespace LiftoffStereo3D
         private static void EnsureTargets(int width, int height)
         {
             int scalePercent = Mathf.RoundToInt(Plugin.EyeResolution.Value);
+            // The game's anti-aliasing option can change from the pause menu while the targets are kept.
+            int msaa = Mathf.Max(1, QualitySettings.antiAliasing);
             if (leftTarget != null && width == screenWidth && height == screenHeight && scalePercent == renderScalePercent &&
-                leftTarget.IsCreated() && stereoFrame.IsCreated())
+                msaa == renderMsaa && leftTarget.IsCreated() && stereoFrame.IsCreated())
             {
                 return;
             }
@@ -575,6 +629,7 @@ namespace LiftoffStereo3D
             screenWidth = width;
             screenHeight = height;
             renderScalePercent = scalePercent;
+            renderMsaa = msaa;
 
             // Same frame size the game itself submits: the screen, scaled down only if it exceeds the
             // largest image the goggles plugin accepts.
@@ -593,7 +648,6 @@ namespace LiftoffStereo3D
             renderWidth = Mathf.Max(1, Mathf.RoundToInt(eyeWidth * scalePercent / 100f));
             renderHeight = Mathf.Max(1, Mathf.RoundToInt(frameHeight * 0.5f * scalePercent / 100f));
 
-            int msaa = Mathf.Max(1, QualitySettings.antiAliasing);
             leftTarget = Create(renderWidth, renderHeight, 24, msaa, RenderTextureReadWrite.Default, "Stereo3D left eye target");
             rightTarget = Create(renderWidth, renderHeight, 24, msaa, RenderTextureReadWrite.Default, "Stereo3D right eye target");
             leftHud = Create(width, height, 24, 1, RenderTextureReadWrite.Default, "Stereo3D left eye with HUD");

@@ -106,8 +106,6 @@ XrSwapchainSubImage HalfImage(const XrSwapchainSubImage& image, int eye) {
     return half;
 }
 
-// Each eye's half of the image is stretched over the whole quad, so the quad keeps the size
-// (screen size and aspect ratio) the game plugin gave it.
 // Where the runtime says the eyes are at displayTime, in the given space.
 bool LocateEyes(XrSession session, XrTime displayTime, XrSpace space, XrView located[2]) {
     if (!g_nextLocateViews) return false;
@@ -135,6 +133,8 @@ float QuadSeparation(XrSession session, XrTime displayTime, XrSpace space, const
     return (ipd > 0.04f && ipd < 0.09f) ? ipd : s.screenSeparation;  // ignore implausible values
 }
 
+// Each eye's half of the image is stretched over the whole quad, so the quad keeps the size
+// (screen size and aspect ratio) the game plugin gave it.
 void SplitAsQuads(const XrCompositionLayerQuad& quad, float separation, XrCompositionLayerQuad out[2]) {
     XrQuaternionf orientation = Normalized(quad.pose.orientation);
     for (int eye = 0; eye < 2; ++eye) {
