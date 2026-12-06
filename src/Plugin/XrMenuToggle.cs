@@ -11,7 +11,7 @@ namespace LiftoffStereo3D
     /// <summary>
     /// Adds a "Stereoscopic 3D" toggle to Options > XR goggles, directly below the screen
     /// position slider, by cloning the game's own XR goggles toggle row, then the 3D Effect
-    /// Strength, XR Resolution and XR Aspect sliders below it, cloned from the screen position
+    /// Strength, Headset Detail (LOD), XR Resolution and XR Aspect sliders below it, cloned from the screen position
     /// slider. They sit in the panel the game shows only while the headset shows the game.
     /// </summary>
     [HarmonyPatch(typeof(XRGogglesOptionsMenu))]
@@ -32,6 +32,12 @@ namespace LiftoffStereo3D
 
         public const string AspectLabel = "XR Aspect";
         public const string AspectTooltip = "Shape of each eye's image, and of the screen in the headset, with an XR Resolution.";
+        public const string LodLabel = "Headset Detail (LOD)";
+        public const string LodTooltip = "How soon buildings and props switch to simpler models in the headset. Game: the quality preset's own. " +
+                                         "Lower values cut the CPU's draw-call work; 0.5 holds 120 fps in busy areas.";
+
+        /// <summary>The LOD slider's steps, left to right; 0 keeps the game's LOD bias (Performance.EyeLodBias).</summary>
+        public static readonly float[] LodSteps = { 0.25f, 0.35f, 0.5f, 0.75f, 0f };
 
         private static Toggle toggle;
         private static GameObject sliderRow;
@@ -43,6 +49,11 @@ namespace LiftoffStereo3D
         private static int shownHeight = -1;
         private static string shownAspect;
         private static bool resolutionTextPlaced, aspectTextPlaced;
+        private static GameObject lodRow;
+        private static Slider lodSlider;
+        private static Text lodText;
+        private static float shownLod = float.NaN;
+        private static bool lodTextPlaced;
         private static bool dumpedHierarchy;
 
         // Controller/keyboard navigation: the game's slider above the toggle, what came after it, and
@@ -78,6 +89,7 @@ namespace LiftoffStereo3D
         {
             if (toggle != null) toggle.SetIsOnWithoutNotify(Plugin.StereoEnabled.Value);
             bool relink = SetShown(sliderRow, Plugin.StereoEnabled.Value);
+            relink |= SetShown(lodRow, Plugin.StereoEnabled.Value);
             relink |= SetShown(aspectRow, Plugin.XrResolutionHeight.Value > 0);
             if (relink) RelinkNavigation();
             if (strengthSlider != null && !Mathf.Approximately(strengthSlider.value, Plugin.EffectStrength.Value))
@@ -115,7 +127,31 @@ namespace LiftoffStereo3D
             }
             if (!resolutionTextPlaced) resolutionTextPlaced = PlaceValueText(resolutionText, resolutionSlider);
             if (!aspectTextPlaced) aspectTextPlaced = PlaceValueText(aspectText, aspectSlider);
+
+            float lod = Plugin.EyeLodBias.Value;
+            if (lod != shownLod)
+            {
+                shownLod = lod;
+                lodTextPlaced = false;
+                if (lodSlider != null) lodSlider.SetValueWithoutNotify(LodStepOf(lod));
+                if (lodText != null) lodText.text = LodText(lod);
+            }
+            if (!lodTextPlaced) lodTextPlaced = PlaceValueText(lodText, lodSlider);
         }
+
+        // The step nearest a configured value (the config may hold one between steps).
+        private static int LodStepOf(float lodBias)
+        {
+            if (lodBias <= 0f) return Array.IndexOf(LodSteps, 0f);
+            int best = 0;
+            for (int i = 1; i < LodSteps.Length; i++)
+            {
+                if (LodSteps[i] > 0f && Mathf.Abs(LodSteps[i] - lodBias) < Mathf.Abs(LodSteps[best] - lodBias)) best = i;
+            }
+            return best;
+        }
+
+        private static string LodText(float lodBias) => lodBias <= 0f ? "Game" : lodBias.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
 
         // The game's number label (SliderDiscreteNumber) can only show numbers, so its text is
         // written here and placed the way it places it: shifted against the handle so it stays
@@ -250,6 +286,14 @@ namespace LiftoffStereo3D
             }
             try
             {
+                after = AddLodSlider(anchorRow, after) ?? after;
+            }
+            catch (Exception e)
+            {
+                Plugin.Log.LogError("Could not add the Headset Detail (LOD) slider: " + e);
+            }
+            try
+            {
                 AddXrSliders(anchorRow, after);
             }
             catch (Exception e)
@@ -257,6 +301,7 @@ namespace LiftoffStereo3D
                 Plugin.Log.LogError("Could not add the XR Resolution and XR Aspect sliders: " + e);
             }
             shownHeight = -1;  // the new sliders need their values and labels
+            shownLod = float.NaN;
             Sync();
             RelinkNavigation();
 
@@ -289,6 +334,24 @@ namespace LiftoffStereo3D
             block.SetActive(Plugin.StereoEnabled.Value);
             Plugin.Log.LogInfo("Added the 3D Effect Strength slider below the Stereoscopic 3D toggle.");
             return block.transform;
+        }
+
+        /// <summary>
+        /// The Headset Detail (LOD) slider (Performance.EyeLodBias in steps), below the strength
+        /// slider and like it shown only while stereo 3D is on: the eye renders are what it changes.
+        /// Returns its block, or null.
+        /// </summary>
+        private static Transform AddLodSlider(Transform sliderBlock, Transform after)
+        {
+            lodRow = CloneSliderBlock(sliderBlock, after, "Stereo3DLodSlider", LodLabel, LodTooltip, out lodSlider);
+            if (lodRow == null) return null;
+            lodText = ValueTextOf(lodRow);
+            lodSlider.minValue = 0f;
+            lodSlider.maxValue = LodSteps.Length - 1;
+            lodSlider.onValueChanged.AddListener(value => Plugin.EyeLodBias.Value = LodSteps[Step(value, LodSteps.Length)]);
+            lodRow.SetActive(Plugin.StereoEnabled.Value);
+            Plugin.Log.LogInfo("Added the Headset Detail (LOD) slider.");
+            return lodRow.transform;
         }
 
         /// <summary>
@@ -391,6 +454,7 @@ namespace LiftoffStereo3D
             navChain.Add(navAbove);
             navChain.Add(toggle);
             AddIfShown(strengthSlider, sliderRow);
+            AddIfShown(lodSlider, lodRow);
             AddIfShown(resolutionSlider, resolutionRow);
             AddIfShown(aspectSlider, aspectRow);
 

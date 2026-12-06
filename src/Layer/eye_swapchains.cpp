@@ -223,9 +223,7 @@ void OnSessionCreated(XrSession session, const void* next) {
     ReleaseSession();  // a session the game never destroyed
     g_session = session;
     const XrBaseInStructure* first = static_cast<const XrBaseInStructure*>(next);
-    const XrBaseInStructure* binding = first;
-    while (binding && binding->type != XR_TYPE_GRAPHICS_BINDING_D3D11_KHR) binding = binding->next;
-    ID3D11Device* device = binding ? reinterpret_cast<const XrGraphicsBindingD3D11KHR*>(binding)->device : nullptr;
+    ID3D11Device* device = D3D11DeviceIn(next);
     if (!device) {
         char why[128];
         std::snprintf(why, sizeof(why), "the session's graphics binding (structure type %d) isn't Direct3D 11",

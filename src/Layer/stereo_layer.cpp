@@ -23,7 +23,9 @@
 // frames missed between xrWaitFrame calls, time the render thread blocks inside the runtime,
 // and render-thread timestamps of the plugin's eye pass and submit (timing render events).
 // The headset's refresh rate comes from XR_FB_display_refresh_rate, which the layer enables on
-// the game's instance when the runtime has it.
+// the game's instance when the runtime has it. The plugin's timing events also mark every step
+// of a stereo frame, and the layer splits each frame into segments between those marks, on the
+// render thread's clock and on the GPU's (frame_timing.h, gpu_timing.h).
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -37,6 +39,8 @@
 #include <vector>
 
 #include "eye_swapchains.h"
+#include "frame_timing.h"
+#include "gpu_timing.h"
 #include "layer_stats.h"
 #include "openxr_min.h"
 
@@ -118,6 +122,34 @@ StereoSettings SnapshotSettings() {
 const int kEventEyesBegin = 0x4C533310;
 const int kEventEyesEnd = 0x4C533311;
 const int kEventSubmit = 0x4C533312;
+// Further marks of the frame breakdown (frame_timing.h): their data is not used, only when the
+// render thread and the GPU reach them.
+const int kEventEyesMid = 0x4C533313;
+const int kEventSubmitBegin = 0x4C533314;
+const int kEventMirrorBegin = 0x4C533315;
+const int kEventMirrorEnd = 0x4C533316;
+const int kEventGogglesEnd = 0x4C533317;
+const int kEventPresentBegin = 0x4C533318;
+const int kEventPresentEnd = 0x4C533319;
+const int kEventUpdateBegin = 0x4C53331A;
+
+// The breakdown point a timing event marks; kFrameStart for the submit, -1 for other ids.
+int PointFor(int eventId) {
+    switch (eventId) {
+        case kEventSubmit: return kFrameStart;
+        case kEventGogglesEnd: return kGogglesEnd;
+        case kEventPresentBegin: return kPresentBegin;
+        case kEventPresentEnd: return kPresentEnd;
+        case kEventUpdateBegin: return kUpdateBegin;
+        case kEventEyesBegin: return kEyesBegin;
+        case kEventEyesMid: return kEyesMid;
+        case kEventEyesEnd: return kEyesEnd;
+        case kEventSubmitBegin: return kSubmitBegin;
+        case kEventMirrorBegin: return kMirrorBegin;
+        case kEventMirrorEnd: return kMirrorEnd;
+        default: return -1;
+    }
+}
 
 // A longer gap between frames is a pause (goggles off, loading), not frames missed by a late app.
 const int64_t kPauseNs = 1000000000;
@@ -133,6 +165,7 @@ std::atomic<uint64_t> g_waitFrames{0};
 std::atomic<uint64_t> g_missedFrames{0};
 std::atomic<uint64_t> g_blockedWaitImageNs{0};
 std::atomic<uint64_t> g_blockedEndFrameNs{0};
+std::atomic<uint64_t> g_blockedWaitFrameNs{0};
 std::atomic<uint64_t> g_rtFrames{0};
 std::atomic<uint64_t> g_rtEyesNs{0};
 std::atomic<uint64_t> g_rtLagNs{0};
@@ -244,6 +277,32 @@ void OnSubmit(int64_t now) {
     g_rtLastSubmit = now;
     if (g_submitPending.exchange(true, std::memory_order_relaxed)) Accumulate(g_unsubmitted, 1);
     Accumulate(g_submits, 1);
+}
+
+// The render thread's frame breakdown: the current frame's marks, open from the first submit.
+FrameMarks g_rtMarks;
+bool g_rtFrameOpen = false;
+ChainTotals g_rtChain;
+
+// A frame is slow when the headset had to show the previous image again: it took more than 1.5
+// refresh periods. 0 while the refresh period is unknown.
+int64_t SlowFrameNs() { return g_refreshPeriodNs.load(std::memory_order_relaxed) * 3 / 2; }
+
+// A submit closes the frame and opens the next, on both clocks.
+void OnFrameBoundary(int64_t now) {
+    if (g_rtFrameOpen) {
+        g_rtMarks.Set(kFrameEnd, now);
+        AddFrame(g_rtChain, g_rtMarks, 1e9 / (double)g_qpcFrequency, SlowFrameNs());
+    }
+    g_rtMarks.Clear();
+    g_rtMarks.Set(kFrameStart, now);
+    g_rtFrameOpen = true;
+    gpu_timing::FrameBoundary(SlowFrameNs());
+}
+
+void OnTimingPoint(int point, int64_t now) {
+    if (g_rtFrameOpen) g_rtMarks.Set(point, now);
+    gpu_timing::Mark(point);
 }
 
 // ---- small vector maths ----
@@ -400,8 +459,10 @@ bool SplitAsProjection(XrSession session, XrTime displayTime, const XrCompositio
     return true;
 }
 
-std::string DescribeLayers(const XrFrameEndInfo* info) {
-    std::string text;
+// Into a caller's string, whose capacity is kept from frame to frame: xrEndFrame runs this every
+// frame on the render thread and must not allocate.
+void DescribeLayers(const XrFrameEndInfo* info, std::string& text) {
+    text.clear();
     char buf[160];
     for (uint32_t i = 0; i < info->layerCount; ++i) {
         const XrCompositionLayerBaseHeader* layer = info->layers[i];
@@ -416,7 +477,7 @@ std::string DescribeLayers(const XrFrameEndInfo* info) {
         }
         text += buf;
     }
-    return text.empty() ? "[no layers]" : text;
+    if (text.empty()) text = "[no layers]";
 }
 
 // The runtime's xrEndFrame, timed: the compositor's back-pressure blocks the render thread here.
@@ -436,7 +497,8 @@ XrResult XRAPI_CALL Hook_xrEndFrame(XrSession session, const XrFrameEndInfo* fra
     }
     g_framesSeen.fetch_add(1, std::memory_order_relaxed);
 
-    std::string signature = DescribeLayers(frameEndInfo);
+    thread_local std::string signature;
+    DescribeLayers(frameEndInfo, signature);
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (signature != g_lastSignature) {
@@ -517,9 +579,12 @@ XrResult XRAPI_CALL Hook_xrEndFrame(XrSession session, const XrFrameEndInfo* fra
     return NextEndFrame(session, &modified);
 }
 
+// Timed too: the runtime holds the game plugin's frame thread here until the next frame is due.
 XrResult XRAPI_CALL Hook_xrWaitFrame(XrSession session, const XrFrameWaitInfo* frameWaitInfo, XrFrameState* frameState) {
     if (!g_nextWaitFrame) return XR_ERROR_RUNTIME_FAILURE;
+    int64_t start = QpcNow();
     XrResult result = g_nextWaitFrame(session, frameWaitInfo, frameState);
+    Accumulate(g_blockedWaitFrameNs, QpcToNs(QpcNow() - start));
     if (!XR_FAILED(result) && frameState) CountDisplayFrame(session, *frameState);
     return result;
 }
@@ -534,20 +599,24 @@ XrResult XRAPI_CALL Hook_xrWaitSwapchainImage(XrSwapchain swapchain, const XrSwa
     return result;
 }
 
-// The eye swapchains need the session's Direct3D 11 device, from its graphics binding; a new
-// session may run at another refresh rate.
+// The eye swapchains and the GPU timing need the session's Direct3D 11 device, from its graphics
+// binding; a new session may run at another refresh rate.
 XrResult XRAPI_CALL Hook_xrCreateSession(XrInstance instance, const XrSessionCreateInfo* createInfo, XrSession* session) {
     if (!g_nextCreateSession) return XR_ERROR_RUNTIME_FAILURE;
     XrResult result = g_nextCreateSession(instance, createInfo, session);
     if (XR_FAILED(result)) return result;
     g_refreshStale.store(true, std::memory_order_relaxed);
-    if (createInfo && session) eye_swapchains::OnSessionCreated(*session, createInfo->next);
+    if (createInfo && session) {
+        eye_swapchains::OnSessionCreated(*session, createInfo->next);
+        gpu_timing::OnSessionCreated(*session, createInfo->next);
+    }
     return result;
 }
 
 XrResult XRAPI_CALL Hook_xrDestroySession(XrSession session) {
     if (!g_nextDestroySession) return XR_ERROR_RUNTIME_FAILURE;
     eye_swapchains::OnSessionDestroying(session);
+    gpu_timing::OnSessionDestroying(session);
     return g_nextDestroySession(session);
 }
 
@@ -763,16 +832,25 @@ const int kEventCopyRightEye = 0x4C533321;
 
 static void __stdcall OnRenderEventAndData(int eventId, void* data) {
     int64_t now = QpcNow();
+    if (eventId == kEventCopyLeftEye || eventId == kEventCopyRightEye) {
+        eye_swapchains::CopyEye(eventId == kEventCopyLeftEye ? 0 : 1, data);
+        return;
+    }
+    int point = PointFor(eventId);
+    if (point < 0) return;
     if (eventId == kEventEyesBegin) OnEyesBegin(now, (int64_t)(intptr_t)data);
     else if (eventId == kEventEyesEnd) OnEyesEnd(now);
-    else if (eventId == kEventSubmit) OnSubmit(now);
-    else if (eventId == kEventCopyLeftEye) eye_swapchains::CopyEye(0, data);
-    else if (eventId == kEventCopyRightEye) eye_swapchains::CopyEye(1, data);
+    if (point == kFrameStart) {
+        OnSubmit(now);
+        OnFrameBoundary(now);
+    } else {
+        OnTimingPoint(point, now);
+    }
 }
 
 // Unity render event callback with data (CommandBuffer.IssuePluginEventAndData) for the timing
-// events kEventEyesBegin, kEventEyesEnd and kEventSubmit (data is the main thread's
-// QueryPerformanceCounter value when it issued the event) and the eye copies.
+// events kEventEyesBegin ... kEventUpdateBegin (data is the main thread's QueryPerformanceCounter
+// value when it issued the event) and the eye copies.
 LS3D_EXPORT void* LS3D_GetRenderEventAndDataFunc() { return reinterpret_cast<void*>(&OnRenderEventAndData); }
 
 // Copies the cumulative frame pacing statistics into stats, at most size bytes of them.
@@ -802,7 +880,29 @@ LS3D_EXPORT void LS3D_GetStats(LS3D_Stats* stats, int size) {
     s.eyeSwapchainFormat = eyes.format;
     s.appPeriodMs = NsToMs((uint64_t)g_appPeriodNs.load());
     s.refreshSource = (int32_t)g_refreshSource.load();
+    s.rtTimedFrames = g_rtChain.all.frames.load();
+    s.rtIrregularFrames = g_rtChain.irregular.load();
+    const GpuTotals& gpu = gpu_timing::Totals();
+    s.gpuTimedFrames = gpu.chain.all.frames.load();
+    s.gpuIrregularFrames = gpu.chain.irregular.load();
+    s.gpuDisjointFrames = gpu.disjoint.load();
+    s.gpuLateFrames = gpu.late.load();
+    s.gpuTimingState = (int32_t)gpu_timing::CurrentState();
+    s.rtSlowFrames = g_rtChain.slow.frames.load();
+    s.gpuSlowFrames = gpu.chain.slow.frames.load();
+    s.blockedWaitFrameMs = NsToMs(g_blockedWaitFrameNs.load());
     std::memcpy(stats, &s, (size_t)size < sizeof(s) ? (size_t)size : sizeof(s));
+}
+
+// Copies the cumulative time of each frame breakdown segment (frame_timing.h, in TimingPoint
+// order: segment i starts at mark i) in milliseconds, at most count of them, for one of the
+// kClock* sets (layer_stats.h). Returns the number of segments; the frames they cover are
+// LS3D_Stats.rtTimedFrames, gpuTimedFrames, rtSlowFrames or gpuSlowFrames.
+LS3D_EXPORT int LS3D_GetFrameSegments(int clock, double* ms, int count) {
+    const ChainTotals& chain = clock == kClockGpu || clock == kClockGpuSlow ? gpu_timing::Totals().chain : g_rtChain;
+    const SegmentTotals& set = clock == kClockRenderThreadSlow || clock == kClockGpuSlow ? chain.slow : chain.all;
+    for (int s = 0; ms && s < count && s < kSegmentCount; ++s) ms[s] = NsToMs(set.segmentNs[s].load());
+    return kSegmentCount;
 }
 
 // Copies a one-line status into buffer (UTF-8, NUL-terminated). Returns the full length.
@@ -812,8 +912,9 @@ LS3D_EXPORT int LS3D_GetStatus(char* buffer, int capacity) {
         std::lock_guard<std::mutex> lock(g_mutex);
         status = g_status;
     }
-    std::string eyes = eye_swapchains::Status();
-    if (!eyes.empty()) status += "; " + eyes;
+    for (const std::string& part : {eye_swapchains::Status(), gpu_timing::Status()}) {
+        if (!part.empty()) status += "; " + part;
+    }
     if (buffer && capacity > 0) {
         int count = (int)status.size() < capacity - 1 ? (int)status.size() : capacity - 1;
         std::memcpy(buffer, status.data(), count);

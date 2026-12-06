@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "gpu_timing.h"
 #include "layer_stats.h"
 #include "openxr_min.h"
 
@@ -43,6 +44,7 @@ bool g_viewsValid = true;
 float g_eyeHalfIpd = 0.032f;
 DWORD g_endFrameSleepMs = 0;
 DWORD g_waitImageSleepMs = 0;
+DWORD g_waitFrameSleepMs = 0;
 XrFrameState g_nextFrameState = {XR_TYPE_FRAME_STATE, nullptr, 0, 0, 1};  // what the fake xrWaitFrame returns
 bool g_runtimeHasRefreshRate = true;      // the fake runtime offers XR_FB_display_refresh_rate
 bool g_refreshRateEnabled = false;        // the instance was created with it
@@ -89,6 +91,7 @@ XrResult XRAPI_CALL Fake_xrLocateViews(XrSession, const XrViewLocateInfo* info, 
 XrResult XRAPI_CALL Fake_xrWaitFrame(XrSession session, const XrFrameWaitInfo* info, XrFrameState* state) {
     CHECK(session == kSession && info && info->type == XR_TYPE_FRAME_WAIT_INFO);
     CHECK(state && state->type == XR_TYPE_FRAME_STATE);
+    if (g_waitFrameSleepMs) Sleep(g_waitFrameSleepMs);
     *state = g_nextFrameState;
     return XR_SUCCESS;
 }
@@ -378,6 +381,12 @@ void TestWaitFrame(PFN_xrWaitFrame waitFrame, PFN_GetStats getStats) {
     LS3D_Stats half = ReadStats(getStats);
     CHECK(half.missedFrames - halfStart.missedFrames == 4);
     CHECK(Near((float)half.displayPeriodMs, 8.333333f) && Near((float)half.appPeriodMs, 16.666666f));
+
+    std::printf("xrWaitFrame: time inside the runtime is added up\n");
+    g_waitFrameSleepMs = 2;
+    WaitFrame(waitFrame, t2 + 10 * P, 2 * P, 1);
+    g_waitFrameSleepMs = 0;
+    CHECK(ReadStats(getStats).blockedWaitFrameMs - half.blockedWaitFrameMs >= 1.0);
 }
 
 void TestRenderTiming(PFN_RenderEventAndData event, PFN_GetStats getStats, PFN_xrEndFrame endFrame,
@@ -397,7 +406,7 @@ void TestRenderTiming(PFN_RenderEventAndData event, PFN_GetStats getStats, PFN_x
     CHECK(after.unsubmitted == before.unsubmitted);
 
     std::printf("render events: unknown ids change nothing\n");
-    event(0x4C533313, QpcData(QpcNow()));
+    event(0x4C53331F, QpcData(QpcNow()));
     event(0x4C533301, QpcData(QpcNow()));  // a frame mark belongs to the plain render event
     LS3D_Stats unchanged = ReadStats(getStats);
     CHECK(std::memcmp(&unchanged, &after, sizeof(after)) == 0);
@@ -752,6 +761,229 @@ void TestRefreshRateFallback(const XrNegotiateApiLayerRequest& request, const La
     g_runtimeHasRefreshRate = true;
 }
 
+// ---- frame breakdown and GPU timing ----
+
+// A GPU whose answers the test decides: each timestamp records the test's clock (in ns), and
+// results are ready only once the test says the GPU got there.
+class ScriptedQueries : public GpuQueries {
+public:
+    int64_t clock = 0;
+    bool ready = false;
+    int disjointSlot = -1;  // this slot's results come back disjoint
+    int reads = 0;
+
+    void BeginFrame(int) override {}
+    void Stamp(int slot, int point) override { stamped_[slot][point] = clock; }
+    void EndFrame(int) override {}
+    GpuQueryResult TryRead(int slot, FrameMarks& marks, uint64_t* frequency) override {
+        ++reads;
+        if (!ready) return GpuQueryResult::NotReady;
+        if (slot == disjointSlot) return GpuQueryResult::Disjoint;
+        for (int point = 0; point < kPointCount; ++point) {
+            if (marks.Has(point)) marks.stamps[point] = stamped_[slot][point];
+        }
+        *frequency = 1000000000;  // ticks are nanoseconds
+        return GpuQueryResult::Ready;
+    }
+
+private:
+    int64_t stamped_[GpuTimer::kSlots][kPointCount] = {};
+};
+
+// Ends the previous frame and marks a new one on the scripted GPU: 1 us to the eyes, 2 us per
+// eye, then 3 us until the next frame's submit (8 us per frame).
+void ScriptedFrame(GpuTimer& timer, ScriptedQueries& gpu, bool repeatEyesBegin = false, int64_t slowNs = 0) {
+    timer.FrameBoundary(slowNs);
+    gpu.clock += 1000;
+    timer.Mark(kEyesBegin);
+    if (repeatEyesBegin) timer.Mark(kEyesBegin);
+    gpu.clock += 2000;
+    timer.Mark(kEyesMid);
+    gpu.clock += 2000;
+    timer.Mark(kEyesEnd);
+    gpu.clock += 3000;
+}
+
+void TestGpuTimerRing() {
+    std::printf("GPU timing: results the GPU hasn't delivered are skipped without waiting, then read in order\n");
+    ScriptedQueries gpu;
+    GpuTotals totals;
+    GpuTimer timer(gpu, totals);
+    for (int i = 0; i < 4; ++i) ScriptedFrame(timer, gpu);  // slots 0-2 ended, slot 3 open
+    CHECK(gpu.reads == 3);  // one try per submit: it stops at the oldest slot that isn't ready
+    CHECK(totals.chain.all.frames == 0 && totals.late == 0);
+    gpu.ready = true;
+    ScriptedFrame(timer, gpu);  // ends slot 3: all four frames are read now
+    const SegmentTotals& all = totals.chain.all;
+    CHECK(all.frames == 4 && totals.late == 0 && totals.disjoint == 0 && totals.chain.irregular == 0);
+    CHECK(all.segmentNs[kFrameStart] == 4 * 1000);
+    CHECK(all.segmentNs[kEyesBegin] == 4 * 2000 && all.segmentNs[kEyesMid] == 4 * 2000);
+    CHECK(all.segmentNs[kEyesEnd] == 4 * 3000);
+    CHECK(all.segmentNs[kPresentBegin] == 0);
+    CHECK(totals.chain.slow.frames == 0);  // no threshold given
+
+    std::printf("GPU timing: a GPU further behind than the ring gives frames up as late instead of stalling\n");
+    gpu.ready = false;
+    for (int i = 0; i < 6; ++i) ScriptedFrame(timer, gpu);  // the 4th, 5th and 6th submits need a pending slot
+    CHECK(totals.late == 3 && totals.chain.all.frames == 4);
+
+    std::printf("GPU timing: a disjoint frame is dropped, the others count\n");
+    ScriptedQueries gpu2;
+    gpu2.ready = true;
+    gpu2.disjointSlot = 1;
+    GpuTotals totals2;
+    GpuTimer timer2(gpu2, totals2);
+    for (int i = 0; i < 4; ++i) ScriptedFrame(timer2, gpu2);  // slots 0, 1, 2 ended and read
+    CHECK(totals2.disjoint == 1 && totals2.chain.all.frames == 2);
+
+    std::printf("frame breakdown: a repeated mark, marks out of order or a pause leave the frame out\n");
+    ScriptedFrame(timer2, gpu2, true);  // ends slot 3, opens slot 0 with EyesBegin twice
+    ScriptedFrame(timer2, gpu2);
+    CHECK(totals2.chain.irregular == 1 && totals2.chain.all.frames == 3);
+    ChainTotals chain;
+    FrameMarks marks;
+    marks.Set(kFrameStart, 0);
+    marks.Set(kEyesBegin, 500);
+    marks.Set(kEyesEnd, 400);
+    marks.Set(kFrameEnd, 1000);
+    AddFrame(chain, marks, 1.0, 0);
+    CHECK(chain.irregular == 1 && chain.all.frames == 0);
+    marks.Clear();
+    marks.Set(kFrameStart, 0);
+    marks.Set(kFrameEnd, 2000000000);  // 2 s
+    AddFrame(chain, marks, 1.0, 0);
+    CHECK(chain.irregular == 1 && chain.all.frames == 0);
+
+    std::printf("frame breakdown: frames over the slow threshold also get their own breakdown\n");
+    ScriptedQueries gpu3;
+    gpu3.ready = true;
+    GpuTotals totals3;
+    GpuTimer timer3(gpu3, totals3);
+    ScriptedFrame(timer3, gpu3);
+    ScriptedFrame(timer3, gpu3, false, 9000);  // the 8 us frame is under 9 us
+    ScriptedFrame(timer3, gpu3, false, 7000);  // and over 7 us
+    CHECK(totals3.chain.all.frames == 2 && totals3.chain.slow.frames == 1);
+    CHECK(totals3.chain.slow.segmentNs[kEyesEnd] == 3000);
+}
+
+void TestD3D11Queries() {
+    std::printf("GPU timing: Direct3D 11 timestamp queries (WARP) deliver frames, read without blocking\n");
+    std::string why;
+    std::unique_ptr<GpuQueries> queries = CreateD3D11Queries(g_device, &why);
+    CHECK(queries != nullptr);
+    if (!queries) {
+        std::printf("  %s\n", why.c_str());
+        return;
+    }
+    GpuTotals totals;
+    GpuTimer timer(*queries, totals);
+    ID3D11Texture2D* source = MakeEyeTexture(g_device, 256, 256, 0x11223344);
+    ID3D11Texture2D* copy = MakeEyeTexture(g_device, 256, 256, 0);
+    for (int i = 0; i < 200 && totals.chain.all.frames.load() < 3; ++i) {
+        timer.FrameBoundary(0);
+        timer.Mark(kEyesBegin);
+        g_context->CopyResource(copy, source);
+        timer.Mark(kEyesEnd);
+        g_context->Flush();
+        Sleep(1);
+    }
+    CHECK(totals.chain.all.frames >= 3 && totals.chain.irregular == 0);
+    source->Release();
+    copy->Release();
+}
+
+typedef int (*PFN_GetFrameSegments)(int, double*, int);
+
+// Timing events of the plugin, in the order it issues them within a frame (see frame_timing.h).
+const int kEvEyesBegin = 0x4C533310, kEvEyesEnd = 0x4C533311, kEvSubmit = 0x4C533312, kEvEyesMid = 0x4C533313;
+const int kEvSubmitBegin = 0x4C533314, kEvMirrorBegin = 0x4C533315, kEvMirrorEnd = 0x4C533316;
+const int kEvGogglesEnd = 0x4C533317, kEvPresentBegin = 0x4C533318, kEvPresentEnd = 0x4C533319;
+const int kEvUpdateBegin = 0x4C53331A;
+
+void Mark(const Layer& layer, int eventId) { layer.renderEventAndData(eventId, QpcData(QpcNow())); }
+
+// One stereo frame after a submit, as the plugin marks it, with presentMs in the present and 2 ms
+// in the left eye; ends with the next submit. swapEyes marks the eyes in the wrong order.
+void MarkedFrame(const Layer& layer, bool swapEyes, DWORD presentMs = 2) {
+    Mark(layer, kEvGogglesEnd);
+    Mark(layer, kEvPresentBegin);
+    Sleep(presentMs);
+    Mark(layer, kEvPresentEnd);
+    Mark(layer, kEvUpdateBegin);
+    Mark(layer, swapEyes ? kEvEyesMid : kEvEyesBegin);
+    Sleep(2);
+    Mark(layer, swapEyes ? kEvEyesBegin : kEvEyesMid);
+    Mark(layer, kEvEyesEnd);
+    Mark(layer, kEvSubmitBegin);
+    Mark(layer, kEvMirrorBegin);
+    Mark(layer, kEvMirrorEnd);
+    Mark(layer, kEvSubmit);
+}
+
+double SegmentSum(const double* after, const double* before) {
+    double sum = 0.0;
+    for (int s = 0; s < kSegmentCount; ++s) sum += after[s] - before[s];
+    return sum;
+}
+
+void TestFrameBreakdown(const Layer& layer, PFN_GetFrameSegments getSegments) {
+    std::printf("frame breakdown: the render thread's segments between the plugin's marks add up to the frame\n");
+    CHECK(getSegments(kClockRenderThread, nullptr, 0) == kSegmentCount);
+    double before[kSegmentCount] = {}, after[kSegmentCount] = {};
+    Mark(layer, kEvSubmit);  // a fresh frame, whatever the earlier tests left open
+    LS3D_Stats s0 = ReadStats(layer.getStats);
+    getSegments(kClockRenderThread, before, kSegmentCount);
+    MarkedFrame(layer, false);
+    LS3D_Stats s1 = ReadStats(layer.getStats);
+    getSegments(kClockRenderThread, after, kSegmentCount);
+    CHECK(s1.rtTimedFrames - s0.rtTimedFrames == 1 && s1.rtIrregularFrames == s0.rtIrregularFrames);
+    CHECK(after[kPresentBegin] - before[kPresentBegin] >= 1.5);
+    CHECK(after[kEyesBegin] - before[kEyesBegin] >= 1.5);
+    CHECK(std::fabs(SegmentSum(after, before) - (s1.rtFrameMs - s0.rtFrameMs)) < 0.01);
+
+    std::printf("frame breakdown: a frame with its marks out of order is left out\n");
+    MarkedFrame(layer, true);
+    LS3D_Stats s2 = ReadStats(layer.getStats);
+    CHECK(s2.rtIrregularFrames - s1.rtIrregularFrames == 1 && s2.rtTimedFrames == s1.rtTimedFrames);
+
+    std::printf("frame breakdown: a frame over 1.5 headset periods also counts in the slow frames' breakdown\n");
+    CHECK(s2.displayPeriodMs > 0.0);  // known from the xrWaitFrame tests: 8.33 ms
+    getSegments(kClockRenderThreadSlow, before, kSegmentCount);
+    MarkedFrame(layer, false, 20);
+    LS3D_Stats s3 = ReadStats(layer.getStats);
+    getSegments(kClockRenderThreadSlow, after, kSegmentCount);
+    CHECK(s3.rtSlowFrames - s2.rtSlowFrames >= 1);
+    CHECK(after[kPresentBegin] - before[kPresentBegin] >= 15.0);
+
+    std::printf("GPU timing: a Direct3D 11 session gets GPU frame breakdowns through the render events\n");
+    CreateD3D11Session(layer, g_device);
+    LS3D_Stats g0 = ReadStats(layer.getStats);
+    CHECK(g0.gpuTimingState == 1);
+    getSegments(kClockGpu, before, kSegmentCount);
+    for (int i = 0; i < 100 && ReadStats(layer.getStats).gpuTimedFrames - g0.gpuTimedFrames < 2; ++i) {
+        MarkedFrame(layer, false);
+        g_context->Flush();  // Unity's present does this in the game
+    }
+    LS3D_Stats g1 = ReadStats(layer.getStats);
+    getSegments(kClockGpu, after, kSegmentCount);
+    CHECK(g1.gpuTimedFrames - g0.gpuTimedFrames >= 2 && g1.gpuIrregularFrames == g0.gpuIrregularFrames);
+    CHECK(SegmentSum(after, before) > 0.0);
+    CHECK(layer.destroySession(kSession) == XR_SUCCESS);
+    CHECK(ReadStats(layer.getStats).gpuTimingState == 0);
+
+    std::printf("GPU timing: unavailable without a Direct3D 11 session, and the status says why\n");
+    XrBaseInStructure vulkanBinding = {(XrStructureType)1000025000, nullptr};
+    XrSessionCreateInfo vulkanSession = {XR_TYPE_SESSION_CREATE_INFO, &vulkanBinding, 0, 1};
+    XrSession session = nullptr;
+    CHECK(layer.createSession(kInstance, &vulkanSession, &session) == XR_SUCCESS);
+    CHECK(ReadStats(layer.getStats).gpuTimingState == 2);
+    CHECK(StatusOf(layer).find("GPU timing unavailable") != std::string::npos);
+    LS3D_Stats v0 = ReadStats(layer.getStats);
+    MarkedFrame(layer, false);
+    CHECK(ReadStats(layer.getStats).gpuTimedFrames == v0.gpuTimedFrames);
+    CHECK(layer.destroySession(kSession) == XR_SUCCESS);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -778,9 +1010,11 @@ int main(int argc, char** argv) {
     auto getStats = reinterpret_cast<PFN_GetStats>(GetProcAddress(dll, "LS3D_GetStats"));
     auto getRenderEventAndDataFunc =
         reinterpret_cast<PFN_GetRenderEventFunc>(GetProcAddress(dll, "LS3D_GetRenderEventAndDataFunc"));
-    CHECK(negotiate && isActive && setOptions && getRenderEventFunc && getStatus && getStats && getRenderEventAndDataFunc);
+    auto getFrameSegments = reinterpret_cast<PFN_GetFrameSegments>(GetProcAddress(dll, "LS3D_GetFrameSegments"));
+    CHECK(negotiate && isActive && setOptions && getRenderEventFunc && getStatus && getStats && getRenderEventAndDataFunc &&
+          getFrameSegments);
     if (!negotiate || !isActive || !setOptions || !getRenderEventFunc || !getStatus || !getStats ||
-        !getRenderEventAndDataFunc) {
+        !getRenderEventAndDataFunc || !getFrameSegments) {
         return 1;
     }
     auto renderEvent = reinterpret_cast<PFN_RenderEvent>(getRenderEventFunc());
@@ -952,6 +1186,9 @@ int main(int argc, char** argv) {
     TestRenderTiming(renderEventAndData, getStats, endFrame, screen);
     TestBlockedTime(getStats, endFrame, waitImage, screen);
     TestStatsSize(getStats);
+    TestGpuTimerRing();
+    TestD3D11Queries();
+    TestFrameBreakdown(layer, getFrameSegments);
     TestRefreshRateFallback(request, layer, waitFrame);  // last: it re-creates the instance without the extension
 
     char status[256];

@@ -43,6 +43,7 @@ namespace LiftoffStereo3D
         internal static ConfigEntry<bool> ProfileMainThread;
         internal static ConfigEntry<bool> BenchmarkFlight;
         internal static ConfigEntry<string> BenchmarkAB;
+        internal static ConfigEntry<bool> MonitorMirror;
         internal static ConfigEntry<bool> DumpMenu;
         internal static ConfigEntry<KeyboardShortcut> SnapshotKey;
         internal static ConfigEntry<int> XrResolutionHeight;
@@ -70,6 +71,7 @@ namespace LiftoffStereo3D
             EffectStrength.SettingChanged += (_, __) => XrMenuToggle.Sync();
             XrResolutionHeight.SettingChanged += (_, __) => XrMenuToggle.Sync();
             XrAspect.SettingChanged += (_, __) => XrMenuToggle.Sync();
+            EyeLodBias.SettingChanged += (_, __) => XrMenuToggle.Sync();
 
             string pluginDirectory = Path.GetDirectoryName(Info.Location);
             LayerBridge.Initialize(pluginDirectory);
@@ -82,6 +84,7 @@ namespace LiftoffStereo3D
             {
                 QueuedDrawReplay.Install(harmony);
                 StereoRenderer.InstallFramePasses();
+                RenderThreadMarks.Install();
             }
             LiftoffStereo3D.BenchmarkFlight.Install();
             if (ProfileMainThread.Value) LoopProfiler.Install();
@@ -153,6 +156,9 @@ namespace LiftoffStereo3D
             BenchmarkAB = Config.Bind("Diagnostics", "BenchmarkAB", "",
                 "While BenchmarkFlight runs, switch one setting between your value (A) and a test value (B) at every 10 s status line, so both fly the same loop. " +
                 "Format Section.Key=value, e.g. Performance.EyeShadowDistance=120. Each status line ends with the variant it measured. The test value isn't saved.");
+            MonitorMirror = Config.Bind("Diagnostics", "MonitorMirror", true,
+                "While stereo is drawn (with SkipMonitorRender), copy the left eye to the monitor. Off leaves the monitor black or frozen; " +
+                "it exists to measure what the mirror and the monitor's present cost (e.g. BenchmarkAB = Diagnostics.MonitorMirror=false).");
             DumpMenu = Config.Bind("Diagnostics", "LogMenuHierarchy", false,
                 "Write the XR goggles options menu hierarchy to the BepInEx log once per session.");
             SnapshotKey = Config.Bind("Diagnostics", "SnapshotKey", new KeyboardShortcut(KeyCode.F9, KeyCode.LeftControl),
@@ -230,6 +236,7 @@ namespace LiftoffStereo3D
                         LiftoffStereo3D.BenchmarkAB.WindowLabel());
             string pacing = FrameStats.PacingReport();
             if (pacing.Length > 0) Log.LogInfo(pacing);
+            foreach (string line in FrameBreakdown.Report()) Log.LogInfo(line);
             string profile = LoopProfiler.Report();
             if (profile.Length > 0) Log.LogInfo(profile);
             LiftoffStereo3D.BenchmarkAB.NextWindow();  // after the status line, so each window measures one variant

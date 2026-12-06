@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 using UnityEngine;
-using UnityEngine.LowLevel;
 using UnityEngine.PlayerLoop;
 using UnityEngine.Rendering;
 
@@ -178,19 +177,10 @@ namespace LiftoffStereo3D
         /// </summary>
         public static void InstallFramePasses()
         {
-            PlayerLoopSystem root = PlayerLoop.GetCurrentPlayerLoop();
-            for (int i = 0; i < root.subSystemList.Length; i++)
+            Type phase = typeof(PostLateUpdate), rendering = typeof(PostLateUpdate.FinishFrameRendering);
+            if (PlayerLoopPasses.Insert<LiftoffStereoRestorePass>(phase, rendering, true, RestoreSkippedCameras) &&
+                PlayerLoopPasses.Insert<LiftoffStereoEyePass>(phase, rendering, false, EyePass))
             {
-                if (root.subSystemList[i].type != typeof(PostLateUpdate)) continue;
-                var phase = root.subSystemList[i];
-                var systems = new List<PlayerLoopSystem>(phase.subSystemList);
-                int index = systems.FindIndex(sys => sys.type == typeof(PostLateUpdate.FinishFrameRendering));
-                if (index < 0) break;
-                systems.Insert(index + 1, new PlayerLoopSystem { type = typeof(LiftoffStereoRestorePass), updateDelegate = RestoreSkippedCameras });
-                systems.Insert(index, new PlayerLoopSystem { type = typeof(LiftoffStereoEyePass), updateDelegate = EyePass });
-                phase.subSystemList = systems.ToArray();
-                root.subSystemList[i] = phase;
-                PlayerLoop.SetPlayerLoop(root);
                 Plugin.Log.LogInfo("Eyes render inside the frame, before Unity renders the cameras. Unity rendering threads: " +
                                    SystemInfo.renderingThreadingMode + (GraphicsJobs ? " (graphics jobs on)." : " (graphics jobs off)."));
                 return;
@@ -229,16 +219,17 @@ namespace LiftoffStereo3D
                 float half = Plugin.CameraSeparation * 0.5f;
                 RenderTexture previous = RenderTexture.active;
                 FrameStats.BeginEyes();
-                MarkRenderThread(LayerBridge.EventEyesBegin);
+                RenderThreadMarks.Mark(LayerBridge.EventEyesBegin);
                 try
                 {
                     DisableEyeEffects();  // inside the try: RestoreEyeEffects undoes whatever part of it was applied
                     RenderEye(leftTarget, leftHud, -half);
+                    RenderThreadMarks.Mark(LayerBridge.EventEyesMid);
                     LoopProfiler.Begin("foliage replay");
                     QueuedDrawReplay.Replay();  // foliage queued for the flight camera was used up by the first eye
                     LoopProfiler.End("foliage replay");
                     RenderEye(rightTarget, rightHud, half);
-                    MarkRenderThread(LayerBridge.EventEyesEnd);
+                    RenderThreadMarks.Mark(LayerBridge.EventEyesEnd);
                 }
                 finally
                 {
@@ -297,6 +288,7 @@ namespace LiftoffStereo3D
 
             bool eyeSwapchains = layout.Kind == FrameKind.EyeSwapchains;
             RenderTexture previous = RenderTexture.active;
+            RenderThreadMarks.Mark(LayerBridge.EventSubmitBegin);
             try
             {
                 // A camera render is stored upside down relative to what OpenXR shows (the game plugin
@@ -311,9 +303,11 @@ namespace LiftoffStereo3D
                     Graphics.CopyTexture(leftEye, 0, 0, 0, 0, layout.EyeWidth, layout.EyeHeight, stereoFrame, 0, 0, 0, 0);
                     Graphics.CopyTexture(rightEye, 0, 0, 0, 0, layout.EyeWidth, layout.EyeHeight, stereoFrame, 0, 0, layout.EyeWidth, 0);
                 }
-                if (Plugin.SkipMonitorRender.Value)
+                if (Plugin.SkipMonitorRender.Value && Plugin.MonitorMirror.Value)
                 {
+                    RenderThreadMarks.Mark(LayerBridge.EventMirrorBegin);
                     Graphics.Blit(leftHud, (RenderTexture)null);  // the monitor shows the left eye
+                    RenderThreadMarks.Mark(LayerBridge.EventMirrorEnd);
                 }
                 if (snapshotRequested)
                 {
@@ -343,6 +337,7 @@ namespace LiftoffStereo3D
             IntPtr source = eyeSwapchains ? leftEyePtr : stereoFramePtr;
             cb.IssuePluginEventAndData(gogglesRenderEventFunc, GogglesHook.EventPrepareSource, source);
             cb.IssuePluginEventAndData(gogglesRenderEventFunc, GogglesHook.EventSubmitFrame, source);
+            cb.IssuePluginEventAndData(LayerBridge.RenderEventAndDataFunc, LayerBridge.EventGogglesEnd, LayerBridge.Timestamp());
             Graphics.ExecuteCommandBuffer(cb);
             lastMark = layout.Kind;
             return true;
@@ -369,17 +364,6 @@ namespace LiftoffStereo3D
             if (commands == null) commands = new CommandBuffer { name = "Liftoff Stereo 3D" };
             commands.Clear();
             return commands;
-        }
-
-        /// <summary>
-        /// Timestamps a point of the eye pass for the layer, which reads the clock again when the
-        /// render thread gets there: that gives the render thread's time for the eyes and its lag.
-        /// </summary>
-        private static void MarkRenderThread(int eventId)
-        {
-            CommandBuffer cb = Commands();
-            cb.IssuePluginEventAndData(LayerBridge.RenderEventAndDataFunc, eventId, LayerBridge.Timestamp());
-            Graphics.ExecuteCommandBuffer(cb);
         }
 
         /// <summary>Tells the layer, in render thread order, how to treat the next submitted frame.</summary>

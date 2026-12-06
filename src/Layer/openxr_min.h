@@ -208,6 +208,13 @@ typedef struct XrGraphicsBindingD3D11KHR {
     ID3D11Device* device;
 } XrGraphicsBindingD3D11KHR;
 
+// The Direct3D 11 device in a session's graphics binding (XrSessionCreateInfo::next), or nullptr.
+inline ID3D11Device* D3D11DeviceIn(const void* next) {
+    const XrBaseInStructure* s = static_cast<const XrBaseInStructure*>(next);
+    while (s && s->type != XR_TYPE_GRAPHICS_BINDING_D3D11_KHR) s = s->next;
+    return s ? reinterpret_cast<const XrGraphicsBindingD3D11KHR*>(s)->device : nullptr;
+}
+
 typedef struct XrSwapchainCreateInfo {
     XrStructureType type;
     const void* next;

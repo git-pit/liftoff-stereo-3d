@@ -23,6 +23,7 @@ namespace LiftoffStereo3D
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int GetStatusFn(byte[] buffer, int capacity);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void GetCountersFn(out ulong framesSeen, out ulong framesSplit, out ulong projectionFallbacks, out ulong framesEmpty);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void GetStatsFn(ref LayerStats stats, int size);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int GetFrameSegmentsFn(int clock, [Out] double[] ms, int count);
 
         private static IsActiveFn isActive;
         private static SetOptionsFn setOptions;
@@ -30,6 +31,7 @@ namespace LiftoffStereo3D
         private static GetStatusFn getStatus;
         private static GetCountersFn getCounters;
         private static GetStatsFn getStats;
+        private static GetFrameSegmentsFn getFrameSegments;
         private static readonly byte[] statusBuffer = new byte[512];
         private static readonly int statsSize = Marshal.SizeOf(typeof(LayerStats));
         private static LayerStats stats;
@@ -78,6 +80,7 @@ namespace LiftoffStereo3D
                 getStatus = Bind<GetStatusFn>(module, "LS3D_GetStatus");
                 getCounters = Bind<GetCountersFn>(module, "LS3D_GetCounters");
                 getStats = Bind<GetStatsFn>(module, "LS3D_GetStats");
+                getFrameSegments = Bind<GetFrameSegmentsFn>(module, "LS3D_GetFrameSegments");
                 RenderEventAndDataFunc = Bind<GetRenderEventFuncFn>(module, "LS3D_GetRenderEventAndDataFunc")();
             }
             catch (Exception e)
@@ -149,6 +152,15 @@ namespace LiftoffStereo3D
         public const int EventEyesBegin = 0x4C533310;
         public const int EventEyesEnd = 0x4C533311;
         public const int EventSubmit = 0x4C533312;
+        // The other marks of the frame breakdown (FrameBreakdown), in the order of the frame.
+        public const int EventEyesMid = 0x4C533313;
+        public const int EventSubmitBegin = 0x4C533314;
+        public const int EventMirrorBegin = 0x4C533315;
+        public const int EventMirrorEnd = 0x4C533316;
+        public const int EventGogglesEnd = 0x4C533317;
+        public const int EventPresentBegin = 0x4C533318;
+        public const int EventPresentEnd = 0x4C533319;
+        public const int EventUpdateBegin = 0x4C53331A;
 
         /// <summary>Unity render event callback with data (for CommandBuffer.IssuePluginEventAndData).</summary>
         public static IntPtr RenderEventAndDataFunc { get; private set; }
@@ -195,6 +207,15 @@ namespace LiftoffStereo3D
 
         /// <summary>The statistics as of the last RefreshStats (cumulative since the layer loaded).</summary>
         public static LayerStats Stats => stats;
+
+        /// <summary>
+        /// Fills ms with the cumulative time of each frame breakdown segment on that clock (no
+        /// allocation: the array is pinned). Returns the layer's segment count, 0 when it isn't loaded.
+        /// </summary>
+        public static int ReadFrameSegments(FrameClock clock, double[] ms)
+        {
+            return Loaded ? getFrameSegments((int)clock, ms, ms.Length) : 0;
+        }
 
         /// <summary>The headset's refresh period in seconds; 0 until known. RefreshSource says where it came from.</summary>
         public static double DisplayPeriod => stats.displayPeriodMs / 1000.0;
@@ -243,6 +264,28 @@ namespace LiftoffStereo3D
         public int eyeSwapchainState, eyeSwapchainWidth, eyeSwapchainHeight, eyeSwapchainFormat;
         public double appPeriodMs;
         public int refreshSource;
+        public ulong rtTimedFrames, rtIrregularFrames, gpuTimedFrames, gpuIrregularFrames, gpuDisjointFrames, gpuLateFrames;
+        public int gpuTimingState;
+        public ulong rtSlowFrames, gpuSlowFrames;
+        public double blockedWaitFrameMs;
+    }
+
+    /// <summary>The frame sets of LS3D_GetFrameSegments: all frames or only the slow ones, on each clock.</summary>
+    internal enum FrameClock
+    {
+        RenderThread = 0,
+        Gpu = 1,
+        RenderThreadSlow = 2,
+        GpuSlow = 3,
+    }
+
+    /// <summary>Mirror of LS3D_Stats.gpuTimingState.</summary>
+    internal enum GpuTimingState
+    {
+        NoSession = 0,
+        Running = 1,
+        NotDirect3D11 = 2,
+        Failed = 3,
     }
 
     /// <summary>Mirror of LS3D_Stats.refreshSource: where the headset's refresh period came from.</summary>

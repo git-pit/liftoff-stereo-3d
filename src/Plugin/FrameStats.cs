@@ -87,7 +87,8 @@ namespace LiftoffStereo3D
             string s = $"Headset pacing: {Hz(now.displayPeriodMs)} Hz ({SourceName(LayerBridge.RefreshSource)}), the runtime paces the game at " +
                        $"{Hz(now.appPeriodMs)} Hz, missed {missed} of {waits + missed} headset frames, " +
                        $"unsubmitted {now.unsubmitted - was.unsubmitted} of {submits} stereo frames, " +
-                       $"blocked in OpenXR {Per(blockedWait + blockedEnd, ends)} ms (wait image {Per(blockedWait, ends)}, end frame {Per(blockedEnd, ends)})";
+                       $"blocked in OpenXR {Per(blockedWait + blockedEnd, ends)} ms (wait image {Per(blockedWait, ends)}, end frame {Per(blockedEnd, ends)}), " +
+                       $"goggles frame thread in xrWaitFrame {Per(now.blockedWaitFrameMs - was.blockedWaitFrameMs, waits)} ms";
             ulong rtFrames = now.rtFrames - was.rtFrames;
             if (rtFrames == 0 || submits == 0) return s;
             return s + $" | render thread: frame {Per(now.rtFrameMs - was.rtFrameMs, submits)} ms, eyes {Per(now.rtEyesMs - was.rtEyesMs, rtFrames)} ms, " +

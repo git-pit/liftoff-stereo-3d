@@ -37,6 +37,9 @@ In Options > Graphics > XR Goggles, with **Enable XR goggles** on:
 - **Stereoscopic 3D**: on or off.
 - **3D Effect Strength** (shown while stereo is on): 0–300%. 100% places the eye cameras 6.4 cm
   apart, an average eye distance; higher values exaggerate depth.
+- **Headset Detail (LOD)** (shown while stereo is on): 0.25, 0.35, 0.5, 0.75 or Game (the quality
+  preset's own LOD bias). Lower values switch to simpler models sooner in the headset only, which
+  cuts the CPU's draw-call work; 0.5 holds 120 fps in busy areas. It sets `EyeLodBias`.
 - **XR Resolution**: Monitor (the game window's size, each eye squeezed to half of it), or each
   eye's image at 480p, 720p, 1080p, 1440p or 2160p. While the goggles show the game, the game
   window is set to one eye's size (the HUD and menus lay out at it) and put back when they stop,
@@ -166,7 +169,7 @@ They only apply while stereo is drawn. The defaults keep the game's own quality,
 | `EyeResolution` | 100 | Per-eye render resolution: 100% = the XR Resolution, or with Monitor half the game resolution each way. 50–200. |
 | `EyeFoliageDensity` | 50 | Grass/straw density in %. |
 | `EyeFoliageShadows` | false | Grass/straw shadows. |
-| `EyeLodBias` | 0 (game's) | Simpler models sooner with values below 1. Without graphics jobs, 0 means 0.5 (and the log warns). |
+| `EyeLodBias` | 0 (game's) | Simpler models sooner with values below 1. Without graphics jobs, 0 means 0.5 (and the log warns). In heavy areas at 120 Hz the limit is Unity's render thread submitting draw calls, and 0.5 is the setting that holds 120 there (Marina Bay at 720p: 95 → 116 fps). |
 | `EyeShadowDistance` | 0 (game's) | Shadow distance in metres. |
 | `EyeShadowCascades` | 0 (game's) | 1, 2 or 4 shadow cascades. |
 | `EyePixelLightCount` | 0 (game's) | Per-pixel lights. |
@@ -190,10 +193,36 @@ Every 10 s the log (`BepInEx\LogOutput.log`) writes:
   (`markers N (M at gate depth)`).
 - A pacing line from the OpenXR layer: `Headset pacing: 120.00 Hz (from the runtime), the runtime
   paces the game at ... Hz, missed M of N headset frames`, then unsubmitted frames, time blocked in
-  OpenXR, and render thread timing. The headset's refresh rate comes from SteamVR through
+  OpenXR (`goggles frame thread in xrWaitFrame` is how long the goggles plugin's own frame thread
+  waits for the runtime's frame pacing, per frame), and render thread timing. The headset's refresh rate comes from SteamVR through
   `XR_FB_display_refresh_rate`, which the layer adds to the game's OpenXR instance; the period
   SteamVR reports to the app is the rate it paces the game at, not the headset's. A missed frame is
   a headset refresh that repeated the game's previous image.
+- While stereo is drawn, a frame breakdown on two lines, averaged per frame. A frame runs from one
+  stereo submit to the next, and the parts add up to it (made-up numbers):
+  `Render thread per frame (N frames): 8.47 ms = update 1.50 + eyes 6.45 (L 3.30, R 3.15) + after eyes
+  0.02 + submit 0.02 + mirror 0.01 + goggles 0.45 + end of frame 0.01 + present 0.20 + until next frame
+  0.10 ms`, then the same parts as `GPU per frame (Direct3D 11 timestamps, ...)`. The parts:
+  - `update`: from the moment the main thread stops waiting for the last present to the eye pass;
+  - `eyes`, `L`, `R`: the eye pass, each eye with its HUD;
+  - `after eyes`: the rest of Unity's camera and UI rendering;
+  - `submit`: the plugin builds the eye images and the side-by-side frame;
+  - `mirror`: the left eye copied to the monitor;
+  - `goggles`: the game's goggles plugin copies the frame and calls `xrEndFrame`; its time inside
+    OpenXR is the pacing line's `blocked`;
+  - `end of frame`: up to Unity's present;
+  - `present`: Unity's present of the game window;
+  - `until next frame`: until the main thread is done waiting for that present.
+
+  Render-thread parts are wall time, including waits for the main thread or the GPU. GPU parts
+  are the time between the GPU reaching two marks, including any idle time in between and time
+  SteamVR's compositor holds the GPU. GPU results arrive a few frames late and are never waited
+  for: `late` counts frames given up because they arrived too late, `disjoint` frames with
+  unreliable timestamps, and `left out` frames whose marks came in an unexpected order.
+
+  When some frames took over 1.5 headset periods (those miss a headset frame), each line is followed
+  by `  slow frames (N, over X ms): ...` with the same parts for those frames only, so the parts that
+  grow in the slow frames stand out.
 
 `[Diagnostics]`:
 
@@ -203,6 +232,9 @@ Every 10 s the log (`BepInEx\LogOutput.log`) writes:
   value (B) at every status line, e.g. `Performance.EyeShadowDistance=120`; each line names its variant.
 - `ProfileMainThread` (takes effect at the next game start): times every step of Unity's player
   loop, each eye camera render and the markers, and adds a breakdown to every status line.
+- `MonitorMirror` (default on): copy the left eye to the monitor while stereo is drawn. Off leaves
+  the monitor black or frozen; it is there to measure the mirror and the monitor's present, e.g.
+  `BenchmarkAB = Diagnostics.MonitorMirror=false`.
 
 ## Files
 
@@ -219,8 +251,12 @@ Every 10 s the log (`BepInEx\LogOutput.log`) writes:
 - `src/Plugin/GraphicsJobsRepair.cs`: puts the graphics jobs line back into `boot.config`.
 - `src/Plugin/GcTimeSlice.cs`: the garbage collector's time slice.
 - `src/Plugin/FrameStats.cs`, `PacingWarnings.cs`: frame timing and pacing for the log.
+- `src/Plugin/RenderThreadMarks.cs`, `FrameBreakdown.cs`: the timing marks of the frame breakdown
+  and its log lines; `PlayerLoopPasses.cs` adds the plugin's steps to Unity's player loop.
 - `src/Plugin/LoopProfiler.cs`: the main thread profiler.
 - `src/Plugin/BenchmarkFlight.cs`, `BenchmarkAB.cs`: the benchmark camera loop and A/B switching.
 - `src/Layer/stereo_layer.cpp`: the OpenXR API layer; `test_layer.cpp` tests it against a fake runtime.
 - `src/Layer/eye_swapchains.cpp`: the layer's own swapchain per eye (Direct3D 11).
+- `src/Layer/frame_timing.h`, `gpu_timing.cpp`: the frame breakdown on the render thread and the GPU
+  (Direct3D 11 timestamp queries).
 - `vendor/BepInEx_5.4.23.5`: the mod loader that `-Install` copies into the game.

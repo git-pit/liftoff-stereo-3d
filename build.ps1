@@ -67,8 +67,8 @@ $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
 $layerSrc = Join-Path $root 'src\Layer'
 $layerOut = Join-Path $buildDir 'layer'
 $cmd = "`"$vcvars`" >nul && cd /d `"$layerOut`" && " +
-       "cl /nologo /std:c++17 /O2 /W4 /EHsc /MT /LD `"$layerSrc\stereo_layer.cpp`" `"$layerSrc\eye_swapchains.cpp`" /Fe:LiftoffStereo3DLayer.dll /link /NOLOGO && " +
-       "cl /nologo /std:c++17 /W4 /EHsc /MT /D_CRT_SECURE_NO_WARNINGS `"$layerSrc\test_layer.cpp`" /Fe:test_layer.exe /link /NOLOGO"
+       "cl /nologo /std:c++17 /O2 /W4 /EHsc /MT /LD `"$layerSrc\stereo_layer.cpp`" `"$layerSrc\eye_swapchains.cpp`" `"$layerSrc\gpu_timing.cpp`" /Fe:LiftoffStereo3DLayer.dll /link /NOLOGO && " +
+       "cl /nologo /std:c++17 /W4 /EHsc /MT /D_CRT_SECURE_NO_WARNINGS `"$layerSrc\test_layer.cpp`" `"$layerSrc\gpu_timing.cpp`" /Fe:test_layer.exe /link /NOLOGO"
 # vcvars writes harmless notes to stderr; only the exit code decides success.
 $ErrorActionPreference = 'Continue'
 cmd /c "$cmd 2>&1"

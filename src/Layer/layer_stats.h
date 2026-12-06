@@ -31,9 +31,29 @@ struct LS3D_Stats {
     double appPeriodMs;              // latest predictedDisplayPeriod: the interval the runtime paces the game at
     int32_t refreshSource;           // where displayPeriodMs comes from: 0 unknown, 1 the runtime
                                      // (XR_FB_display_refresh_rate), 2 the shortest appPeriodMs this session
+    // Frame breakdowns (frame_timing.h); their segment times come from LS3D_GetFrameSegments.
+    uint64_t rtTimedFrames;          // render-thread frames in the breakdown
+    uint64_t rtIrregularFrames;      // render-thread frames left out: marks out of order or repeated
+    uint64_t gpuTimedFrames;         // GPU frames in the breakdown
+    uint64_t gpuIrregularFrames;
+    uint64_t gpuDisjointFrames;      // GPU frames dropped because the timestamps were unreliable
+    uint64_t gpuLateFrames;          // GPU frames dropped because the results came too late for the query ring
+    int32_t gpuTimingState;          // 0 no session, 1 running (Direct3D 11), 2 not Direct3D 11, 3 failed
+    uint64_t rtSlowFrames;           // render-thread frames over 1.5 headset periods (their own breakdown)
+    uint64_t gpuSlowFrames;          // GPU frames over 1.5 headset periods
+    double blockedWaitFrameMs;       // time inside the runtime's xrWaitFrame (the game plugin's frame thread)
 };
 
 static_assert(offsetof(LS3D_Stats, displayPeriodMs) == 8, "LS3D_Stats layout");
 static_assert(offsetof(LS3D_Stats, eyeSwapchainFrames) == 112, "LS3D_Stats layout");
 static_assert(offsetof(LS3D_Stats, appPeriodMs) == 144, "LS3D_Stats layout");
-static_assert(sizeof(LS3D_Stats) == 160, "LS3D_Stats layout");
+static_assert(offsetof(LS3D_Stats, rtTimedFrames) == 160, "LS3D_Stats layout");
+static_assert(offsetof(LS3D_Stats, gpuTimingState) == 208, "LS3D_Stats layout");
+static_assert(offsetof(LS3D_Stats, rtSlowFrames) == 216, "LS3D_Stats layout");
+static_assert(sizeof(LS3D_Stats) == 240, "LS3D_Stats layout");
+
+// LS3D_GetFrameSegments sets: all frames or only the slow ones, on each clock.
+const int kClockRenderThread = 0;
+const int kClockGpu = 1;
+const int kClockRenderThreadSlow = 2;
+const int kClockGpuSlow = 3;
