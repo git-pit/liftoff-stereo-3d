@@ -1,0 +1,10 @@
+{
+    "file_format_version": "1.0.0",
+    "api_layer": {
+        "name": "XR_APILAYER_LIFTOFF_stereo3d",
+        "library_path": ".\\LiftoffStereo3DLayer.dll",
+        "api_version": "1.0",
+        "implementation_version": "1",
+        "description": "Splits Liftoff's XR goggles screen into a side-by-side stereo image per eye."
+    }
+}
