@@ -1,8 +1,9 @@
 // The layer's own swapchains, one per eye, for stereo frames that don't go through the game
 // plugin's single swapchain: a side-by-side pair wider than the runtime's largest image (2160p
-// 21:9), or any wide frame when the BepInEx plugin asks for them. The plugin hands over its two
-// eye textures with render events on Unity's render thread; they are copied into these
-// swapchains there, and xrEndFrame shows them in place of the game plugin's image.
+// 21:9, or a large immersive render scale), or any wide frame when the BepInEx plugin asks for
+// them. The plugin hands over its two eye textures with render events on Unity's render thread;
+// they are copied into these swapchains there, and xrEndFrame shows them in place of the game
+// plugin's image (as eye screens, or as an immersive projection layer).
 //
 // Direct3D 11 only, the graphics API the game runs on: the device comes from the session's
 // graphics binding, and every other API leaves the feature unavailable (the plugin then keeps

@@ -30,6 +30,13 @@ namespace LiftoffStereo3D
     ///
     /// Every frame submitted to the goggles is marked with its FrameKind by a render event queued
     /// right before the game plugin's events, so the layer splits exactly the stereo frames.
+    ///
+    /// Immersive mode ([XR] Mode, ImmersiveView) uses the same passes with full eye images sized by
+    /// the render scale: each 3D camera is moved and turned to the eye and given the headset's
+    /// off-centre field of view for it, effects that assume a centred one are switched off for the
+    /// eye renders, and the window-sized HUD texture (holding the part of the eye under the HUD
+    /// panel) is drawn onto that panel in each eye at submit. The layer shows the eyes as a
+    /// projection layer with the same views.
     /// </summary>
     internal static class StereoRenderer
     {
@@ -206,6 +213,7 @@ namespace LiftoffStereo3D
                     // goggles stop, and foliage would stay cut down in the 2D game.
                     SetStereoActive(false);
                     CheckpointMarkers.Release("stereo isn't drawn");
+                    RestoreHeldEffects();  // the game's own render (2D, paused, goggles off) needs them
                     return;
                 }
                 lastBlockReason = null;
@@ -215,7 +223,8 @@ namespace LiftoffStereo3D
                 EnsureTargets(width, height);
 
                 CollectEyeCameras();
-                CheckpointMarkers.Collect();
+                CheckpointMarkers.Collect(layout.Immersive);
+                if (layout.Immersive) ImmersiveView.UpdateHud(width / (float)height);
                 float half = Plugin.CameraSeparation * 0.5f;
                 RenderTexture previous = RenderTexture.active;
                 FrameStats.BeginEyes();
@@ -223,12 +232,12 @@ namespace LiftoffStereo3D
                 try
                 {
                     DisableEyeEffects();  // inside the try: RestoreEyeEffects undoes whatever part of it was applied
-                    RenderEye(leftTarget, leftHud, -half);
+                    RenderEye(leftTarget, leftHud, -half, 0);
                     RenderThreadMarks.Mark(LayerBridge.EventEyesMid);
                     LoopProfiler.Begin("foliage replay");
                     QueuedDrawReplay.Replay();  // foliage queued for the flight camera was used up by the first eye
                     LoopProfiler.End("foliage replay");
-                    RenderEye(rightTarget, rightHud, half);
+                    RenderEye(rightTarget, rightHud, half, 1);
                     RenderThreadMarks.Mark(LayerBridge.EventEyesEnd);
                 }
                 finally
@@ -282,11 +291,12 @@ namespace LiftoffStereo3D
             {
                 SetStereoActive(false);
                 CheckpointMarkers.Release("stereo stopped");
+                RestoreHeldEffects();
                 MarkNextFrame(FrameKind.Mono);  // queued before the game's own submit events
                 return false;
             }
 
-            bool eyeSwapchains = layout.Kind == FrameKind.EyeSwapchains;
+            bool eyeSwapchains = layout.UsesEyeSwapchains;
             RenderTexture previous = RenderTexture.active;
             RenderThreadMarks.Mark(LayerBridge.EventSubmitBegin);
             try
@@ -296,8 +306,8 @@ namespace LiftoffStereo3D
                 // -xrgoggles-flip option leaves that to the game plugin, which the layer's own
                 // swapchains don't go through.
                 eyesFlipped = eyeSwapchains || !flipVertically;
-                ComposeEye(leftTarget, leftHud, leftEye);
-                ComposeEye(rightTarget, rightHud, rightEye);
+                ComposeEye(leftTarget, leftHud, leftEye, 0);
+                ComposeEye(rightTarget, rightHud, rightEye, 1);
                 if (!eyeSwapchains)
                 {
                     Graphics.CopyTexture(leftEye, 0, 0, 0, 0, layout.EyeWidth, layout.EyeHeight, stereoFrame, 0, 0, 0, 0);
@@ -306,7 +316,8 @@ namespace LiftoffStereo3D
                 if (Plugin.SkipMonitorRender.Value && Plugin.MonitorMirror.Value)
                 {
                     RenderThreadMarks.Mark(LayerBridge.EventMirrorBegin);
-                    Graphics.Blit(leftHud, (RenderTexture)null);  // the monitor shows the left eye
+                    // The monitor shows the left eye (immersive: the part under the HUD panel, with the HUD).
+                    Graphics.Blit(leftHud, (RenderTexture)null);
                     RenderThreadMarks.Mark(LayerBridge.EventMirrorEnd);
                 }
                 if (snapshotRequested)
@@ -344,8 +355,9 @@ namespace LiftoffStereo3D
         }
 
         // The eye's screen-sized image (3D and HUD) scaled into the eye image; or, when the window
-        // isn't one eye's size, the full-resolution 3D image with the window-sized HUD drawn over it.
-        private static void ComposeEye(RenderTexture target, RenderTexture hud, RenderTexture eye)
+        // isn't one eye's size, the full-resolution 3D image with the window-sized HUD drawn over it;
+        // or, immersive, the 3D image with the HUD drawn onto its panel.
+        private static void ComposeEye(RenderTexture target, RenderTexture hud, RenderTexture eye, int eyeIndex)
         {
             if (!layout.CompositeHud)
             {
@@ -353,7 +365,8 @@ namespace LiftoffStereo3D
                 return;
             }
             Graphics.Blit(target, eye, FlipScale(eyesFlipped), FlipOffset(eyesFlipped));
-            HudCompositor.DrawOver(hud, eye, eyesFlipped);
+            if (layout.Immersive) HudCompositor.DrawOnto(hud, eye, ImmersiveView.HudCorners(eyeIndex), eyesFlipped);
+            else HudCompositor.DrawOver(hud, eye, eyesFlipped);
         }
 
         private static Vector2 FlipScale(bool flip) => flip ? new Vector2(1f, -1f) : Vector2.one;
@@ -380,10 +393,17 @@ namespace LiftoffStereo3D
         {
             if (active == stereoWasActive) return;
             stereoWasActive = active;
-            Plugin.Log.LogInfo(active
-                ? $"Stereo 3D on: {layout.Summary()}; {Plugin.LayerMode.Value} layer; " +
-                  $"camera separation {Plugin.CameraSeparation * 100f:0.0} cm ({Plugin.EffectStrength.Value:0}% effect)."
-                : "Stereo 3D paused; the goggles show the normal 2D screen.");
+            if (!active)
+            {
+                Plugin.Log.LogInfo("Stereo 3D paused; the goggles show the normal 2D screen.");
+                return;
+            }
+            // Immersive places the eyes at the headset's eye positions (the distance is in the
+            // "Immersive: eye views" line); the screen mode uses CameraSeparation.
+            string eyes = layout.Immersive
+                ? $"eye cameras at the headset's eye positions ({Plugin.ImmersiveEffectStrength.Value:0}% effect)"
+                : $"camera separation {Plugin.CameraSeparation * 100f:0.0} cm ({Plugin.EffectStrength.Value:0}% effect)";
+            Plugin.Log.LogInfo($"Stereo 3D on: {layout.Summary()}; {Plugin.LayerMode.Value} layer; {eyes}.");
         }
 
         // ---- eye rendering ----
@@ -415,8 +435,19 @@ namespace LiftoffStereo3D
         private static readonly List<Behaviour> effectBuffer = new List<Behaviour>();
         private static string effectsOffSetting;
         private static readonly HashSet<string> effectsOff = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // Type.Name builds a new string on every call in Unity's Mono; the names are looked up per frame.
+        private static readonly Dictionary<Type, string> effectTypeNames = new Dictionary<Type, string>();
+        // Immersive-only effects kept off between frames (see DisableEffectBehaviours), and the
+        // ImmersiveAmbientOcclusion value they were held with.
+        private static readonly List<Behaviour> heldEffects = new List<Behaviour>();
+        private static bool heldWithAo;
 
-        /// <summary>Switches off, for the eye renders only, the camera effects named in EyeEffectsOff.</summary>
+        /// <summary>
+        /// Switches off, for the eye renders only, the camera effects named in EyeEffectsOff (and in
+        /// immersive mode those that assume a centred view), then applies the eye-only quality trims.
+        /// The effects go first: the fisheye lens's OnDisable resets the LOD bias, which would
+        /// otherwise overwrite the Headset Detail (LOD) one.
+        /// </summary>
         private static void DisableEyeEffects()
         {
             string setting = Plugin.EyeEffectsOff.Value ?? "";
@@ -429,6 +460,7 @@ namespace LiftoffStereo3D
                     if (name.Trim().Length > 0) effectsOff.Add(name.Trim());
                 }
             }
+            DisableEffectBehaviours();
             savedCascades = savedLodBias = savedPixelLights = -1f;
             int pixelLights = Plugin.EyePixelLightCount.Value;
             if (pixelLights > 0 && pixelLights < QualitySettings.pixelLightCount)
@@ -455,18 +487,81 @@ namespace LiftoffStereo3D
                 savedShadowDistance = QualitySettings.shadowDistance;
                 QualitySettings.shadowDistance = shadowDistance;
             }
-            if (effectsOff.Count == 0) return;
+        }
+
+        // The ambient occlusion and the fisheye lens rebuild their materials, meshes and maps in
+        // OnEnable and destroy them in OnDisable, so switching them off and on around every frame's
+        // eye renders churns resources each frame. While immersive is drawn with SkipMonitorRender
+        // nothing else renders these cameras (the monitor gets the left eye), so those effects are
+        // held off between frames instead, and switched back on whenever that stops
+        // (RestoreHeldEffects). EyeEffectsOff effects are still switched per frame.
+        private static void DisableEffectBehaviours()
+        {
+            bool immersive = layout.Immersive;
+            bool hold = immersive && Plugin.SkipMonitorRender.Value;
+            bool ambientOcclusion = Plugin.ImmersiveAmbientOcclusion.Value;
+            if (!hold || heldWithAo != ambientOcclusion) RestoreHeldEffects();
+            heldWithAo = ambientOcclusion;
+            if (effectsOff.Count == 0 && !immersive) return;
             foreach (Camera cam in eyeCameras)
             {
                 cam.GetComponents(effectBuffer);  // fills the reused list: no array per camera per frame
                 foreach (Behaviour b in effectBuffer)
                 {
-                    if (b == null || b == cam || !b.enabled || !effectsOff.Contains(b.GetType().Name)) continue;
+                    if (b == null || b == cam || !b.enabled) continue;  // held effects are off, so skipped
+                    Type type = b.GetType();
+                    if (!effectTypeNames.TryGetValue(type, out string name)) effectTypeNames[type] = name = type.Name;
+                    if (immersive && b is UnityEngine.PostProcessing.PostProcessingBehaviour post) DisableTemporalAntialiasing(post);
+                    bool immersiveOff = immersive && OffWhenImmersive(name);
+                    if (!immersiveOff && !effectsOff.Contains(name)) continue;
                     b.enabled = false;
-                    disabledEffects.Add(b);
+                    if (!immersiveOff || !hold) disabledEffects.Add(b);
+                    else if (!heldEffects.Contains(b)) heldEffects.Add(b);  // the game may have switched it back on
                 }
             }
             effectBuffer.Clear();
+        }
+
+        /// <summary>Switches the effects held off for immersive mode back on.</summary>
+        private static void RestoreHeldEffects()
+        {
+            foreach (Behaviour b in heldEffects)
+            {
+                if (b != null) b.enabled = true;
+            }
+            heldEffects.Clear();
+        }
+
+        private static bool warnedFisheye, warnedTaa;
+        private static readonly List<UnityEngine.PostProcessing.PostProcessingProfile> taaOff = new List<UnityEngine.PostProcessing.PostProcessingProfile>();
+
+        // Effects that assume a centred field of view, which the headset's eye views aren't: the
+        // ambient occlusion rebuilds view rays from fieldOfView and aspect alone (its shading would
+        // sit beside the objects), and the fisheye lens replaces the projection.
+        private static bool OffWhenImmersive(string effect)
+        {
+            if (effect == "AmplifyOcclusionEffect") return !Plugin.ImmersiveAmbientOcclusion.Value;
+            if (effect != "LiftoffFisheye") return false;
+            if (!warnedFisheye)
+            {
+                warnedFisheye = true;
+                Plugin.Log.LogWarning("Immersive: the fisheye lens (LiftoffFisheye) is on; it is switched off for the eye renders, which use the headset's own field of view.");
+            }
+            return true;
+        }
+
+        // Post Processing's temporal anti-aliasing replaces the camera's projection with a jittered
+        // centred one from fieldOfView and aspect, which would undo the eye's off-centre view: it is
+        // switched off in the profile for the eye renders (restored with the effects).
+        private static void DisableTemporalAntialiasing(UnityEngine.PostProcessing.PostProcessingBehaviour post)
+        {
+            var profile = post.profile;
+            if (profile == null || !profile.antialiasing.enabled || profile.antialiasing.settings.method != UnityEngine.PostProcessing.AntialiasingModel.Method.Taa) return;
+            profile.antialiasing.enabled = false;
+            taaOff.Add(profile);
+            if (warnedTaa) return;
+            warnedTaa = true;
+            Plugin.Log.LogWarning("Immersive: Post Processing's temporal anti-aliasing is on; it is switched off for the eye renders (it would replace the eye's off-centre view).");
         }
 
         private static float savedShadowDistance = -1f, savedCascades = -1f, savedLodBias = -1f, savedPixelLights = -1f;
@@ -513,6 +608,11 @@ namespace LiftoffStereo3D
                 if (b != null) b.enabled = true;
             }
             disabledEffects.Clear();
+            foreach (var profile in taaOff)
+            {
+                if (profile != null) profile.antialiasing.enabled = true;
+            }
+            taaOff.Clear();
         }
 
         /// <summary>
@@ -528,9 +628,13 @@ namespace LiftoffStereo3D
         /// the overlay cameras drawn on top. The HUD canvases size themselves from their camera's
         /// pixel size, so drawing them at any other size than the screen's would re-layout them
         /// mid-frame (doubled text, wasted time).
+        ///
+        /// Immersive: the 3D cameras are moved and turned to the headset's eye (index eye, 0 left)
+        /// and given its off-centre field of view instead of the sideways offset.
         /// </summary>
-        private static void RenderEye(RenderTexture target, RenderTexture hud, float offset)
+        private static void RenderEye(RenderTexture target, RenderTexture hud, float offset, int eye)
         {
+            bool immersive = layout.Immersive;
             RenderTexture.active = target;
             GL.Clear(true, true, Color.black);
             bool onHud = false;
@@ -539,12 +643,14 @@ namespace LiftoffStereo3D
                 bool moves = MovesWithEye(cam);
                 if (!onHud && !moves)
                 {
-                    CopyToHud(target, hud);
+                    CopyToHud(target, hud, eye);
                     onHud = true;
                 }
                 RenderTexture into = onHud ? hud : target;
                 Transform t = cam.transform;
                 Vector3 localPosition = t.localPosition;
+                Quaternion localRotation = t.localRotation;
+                float fieldOfView = cam.fieldOfView;
                 RenderTexture oldTarget = cam.targetTexture;
                 // Read before the target is set, so this is the screen's aspect ratio. It is kept: the
                 // eye target matches it only to rounding, and the HUD texture must match the monitor
@@ -553,18 +659,20 @@ namespace LiftoffStereo3D
                 float aspect = moves && layout.Kind != FrameKind.Stereo ? layout.EyeWidth / (float)layout.EyeHeight : cam.aspect;
                 bool occlusion = cam.useOcclusionCulling;
                 float farClip = cam.farClipPlane;
-                string section = LoopProfiler.Installed ? (offset < 0f ? "left eye " : "right eye ") + cam.name : null;
+                string section = LoopProfiler.Installed ? (eye == 0 ? "left eye " : "right eye ") + cam.name : null;
                 try
                 {
                     if (moves)
                     {
-                        t.position += t.right * offset;
+                        if (!immersive) t.position += t.right * offset;
                         if (!Plugin.EyeOcclusionCulling.Value) cam.useOcclusionCulling = false;
                         float eyeFar = Plugin.EyeFarClip.Value;
                         if (eyeFar > 0f && eyeFar < farClip && eyeFar > cam.nearClipPlane) cam.farClipPlane = eyeFar;
                     }
                     cam.targetTexture = into;
-                    cam.aspect = aspect;
+                    // Immersive: after the far clip and the target, which the eye's projection uses.
+                    if (moves && immersive) ImmersiveView.Apply(cam, eye);
+                    else cam.aspect = aspect;
                     if (moves && ReferenceEquals(cam, CheckpointMarkers.ReferenceCamera)) CheckpointMarkers.CaptureEye(cam, offset);
                     if (section != null) LoopProfiler.Begin(section);
                     cam.Render();
@@ -573,21 +681,40 @@ namespace LiftoffStereo3D
                 finally
                 {
                     cam.targetTexture = oldTarget;
+                    if (moves && immersive)
+                    {
+                        // The game never gives these cameras a projection of their own (it sets
+                        // fieldOfView), so the reset brings back exactly what they had.
+                        cam.ResetProjectionMatrix();
+                        cam.fieldOfView = fieldOfView;
+                        t.localRotation = localRotation;
+                    }
                     cam.ResetAspect();  // the game never sets these cameras' aspect itself
                     cam.useOcclusionCulling = occlusion;
                     cam.farClipPlane = farClip;
                     t.localPosition = localPosition;
                 }
             }
-            if (!onHud) CopyToHud(target, hud);
+            if (!onHud) CopyToHud(target, hud, eye);
             CheckpointMarkers.Draw(hud);  // over the HUD, so the composited path carries them too
         }
 
         // The 3D image into the screen-sized texture the HUD draws on. When the HUD is composited over
         // the full-resolution eye, its alpha is cleared so that only the HUD's own pixels cover the eye.
-        private static void CopyToHud(RenderTexture target, RenderTexture hud)
+        // Immersive: the markers go into the eye image at their gates first, and the HUD texture gets
+        // the part of the eye image under the HUD panel (what the monitor mirror shows behind the HUD).
+        private static void CopyToHud(RenderTexture target, RenderTexture hud, int eye)
         {
-            Graphics.Blit(target, hud);
+            if (!layout.Immersive)
+            {
+                Graphics.Blit(target, hud);
+            }
+            else
+            {
+                CheckpointMarkers.DrawInEye(target, ImmersiveView.HudPixelScale(eye, target.width, layout.ScreenWidth));
+                Rect bounds = ImmersiveView.HudBounds(eye);
+                Graphics.Blit(target, hud, bounds.size, bounds.position);
+            }
             if (layout.CompositeHud) HudCompositor.ClearAlpha(hud);
         }
 
@@ -662,7 +789,7 @@ namespace LiftoffStereo3D
                 string path = System.IO.Path.Combine(BepInEx.Paths.BepInExRootPath, "stereo3d-snapshot.png");
                 System.IO.File.WriteAllBytes(path, ImageConversion.EncodeToPNG(tex));
                 Plugin.Log.LogInfo($"Saved the stereo frame ({2 * w}x{h}: left eye | right eye, {w}x{h} each, " +
-                                   (layout.Kind == FrameKind.EyeSwapchains ? "from the layer's eye swapchains" : "as in the goggles' frame") + $") to {path}.");
+                                   (layout.UsesEyeSwapchains ? "from the layer's eye swapchains" : "as in the goggles' frame") + $") to {path}.");
             }
             catch (Exception e)
             {
@@ -698,9 +825,11 @@ namespace LiftoffStereo3D
             // The game's anti-aliasing option can change from the pause menu while the targets are kept.
             int msaa = Mathf.Max(1, QualitySettings.antiAliasing);
             Vector2Int chosen = XrResolution.Eye;
-            FrameLayout wanted = FrameLayout.For(width, height, scalePercent, msaa, MaxImageSize(), chosen, Plugin.LayerSwapchains.Value,
-                                                 chosen == Vector2Int.zero ? FrameLayout.Note.None : EyeSwapchainsUnavailable(),
-                                                 chosen != Vector2Int.zero && HudCompositor.Ready);
+            FrameLayout wanted = ImmersiveNow()
+                ? FrameLayout.ForImmersive(width, height, msaa, MaxImageSize(), ImmersiveView.EyeSize, Plugin.LayerSwapchains.Value, EyeSwapchainsUnavailable())
+                : FrameLayout.For(width, height, scalePercent, msaa, MaxImageSize(), chosen, Plugin.LayerSwapchains.Value,
+                                  chosen == Vector2Int.zero ? FrameLayout.Note.None : EyeSwapchainsUnavailable(),
+                                  chosen != Vector2Int.zero && HudCompositor.Ready);
             if (haveTargets && wanted.Equals(layout) && leftTarget.IsCreated() && leftEye.IsCreated() && (stereoFrame == null || stereoFrame.IsCreated()))
             {
                 return;
@@ -708,7 +837,27 @@ namespace LiftoffStereo3D
             ReleaseTargets();
             layout = wanted;
             CreateTargets();
-            Plugin.Log.LogInfo($"{layout.Describe()} {QualitySettings.activeColorSpace} color space.");
+            Plugin.Log.LogInfo($"{layout.Describe()} {QualitySettings.activeColorSpace} color space." + (layout.Immersive ? " " + ImmersiveView.Describe() : ""));
+        }
+
+        private static string lastImmersiveReason;
+
+        // Whether this frame is drawn immersive: chosen, and the layer has the eye views and the
+        // recommended size. Reads them every frame (no allocation); a reason not to is logged once.
+        private static bool ImmersiveNow()
+        {
+            if (!ImmersiveView.Wanted)
+            {
+                lastImmersiveReason = null;
+                return false;
+            }
+            string why = ImmersiveView.Unavailable();
+            if (why != null && why != lastImmersiveReason)
+            {
+                Plugin.Log.LogInfo("Immersive mode is on but not drawn: " + why + "; showing the virtual screen meanwhile.");
+            }
+            lastImmersiveReason = why;
+            return why == null;
         }
 
         private static void CreateTargets()
@@ -716,13 +865,13 @@ namespace LiftoffStereo3D
             int msaa = layout.Msaa;
             leftTarget = Create(layout.RenderWidth, layout.RenderHeight, 24, msaa, RenderTextureReadWrite.Default, "Stereo3D left eye target");
             rightTarget = Create(layout.RenderWidth, layout.RenderHeight, 24, msaa, RenderTextureReadWrite.Default, "Stereo3D right eye target");
-            leftHud = Create(layout.ScreenWidth, layout.ScreenHeight, 24, 1, RenderTextureReadWrite.Default, "Stereo3D left eye with HUD");
-            rightHud = Create(layout.ScreenWidth, layout.ScreenHeight, 24, 1, RenderTextureReadWrite.Default, "Stereo3D right eye with HUD");
+            leftHud = Create(layout.ScreenWidth, layout.ScreenHeight, 24, 1, RenderTextureReadWrite.Default, "Stereo3D left eye with HUD", layout.Immersive);
+            rightHud = Create(layout.ScreenWidth, layout.ScreenHeight, 24, 1, RenderTextureReadWrite.Default, "Stereo3D right eye with HUD", layout.Immersive);
             leftEye = Create(layout.EyeWidth, layout.EyeHeight, 0, 1, RenderTextureReadWrite.sRGB, "Stereo3D left eye");
             rightEye = Create(layout.EyeWidth, layout.EyeHeight, 0, 1, RenderTextureReadWrite.sRGB, "Stereo3D right eye");
             leftEyePtr = leftEye.GetNativeTexturePtr();
             rightEyePtr = rightEye.GetNativeTexturePtr();
-            if (layout.Kind != FrameKind.EyeSwapchains)
+            if (!layout.UsesEyeSwapchains)
             {
                 stereoFrame = Create(layout.FrameWidth, layout.FrameHeight, 0, 1, RenderTextureReadWrite.sRGB, "Stereo3D frame");
                 stereoFramePtr = stereoFrame.GetNativeTexturePtr();
@@ -753,19 +902,28 @@ namespace LiftoffStereo3D
             }
         }
 
-        private static RenderTexture Create(int width, int height, int depth, int msaa, RenderTextureReadWrite readWrite, string name)
+        // mipmapped: for the immersive HUD, drawn smaller than its size onto the panel (HudCompositor
+        // generates the mips when it draws).
+        private static RenderTexture Create(int width, int height, int depth, int msaa, RenderTextureReadWrite readWrite, string name,
+                                            bool mipmapped = false)
         {
             var rt = new RenderTexture(width, height, depth, RenderTextureFormat.ARGB32, readWrite)
             {
                 name = name,
                 antiAliasing = msaa,
+                useMipMap = mipmapped,
+                autoGenerateMips = false,
             };
+            if (mipmapped) rt.filterMode = FilterMode.Trilinear;
             rt.Create();
             return rt;
         }
 
+        // Also the exit for every stop of the current layout (Screen <-> Immersive, stereo toggled
+        // off, DisableForSession, plugin unloaded): the held immersive effects come back on.
         public static void ReleaseTargets()
         {
+            RestoreHeldEffects();
             Release(ref leftTarget);
             Release(ref rightTarget);
             Release(ref leftHud);

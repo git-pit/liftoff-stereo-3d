@@ -23,6 +23,8 @@ namespace LiftoffStereo3D
     /// wider than the goggles allow (or LayerSwapchains = Always), one OpenXR layer swapchain per
     /// eye. The HUD always renders at the game window's size (the size it lays out at); when the
     /// window isn't one eye's size, it is drawn over the full-resolution eye image instead.
+    /// Immersive frames are laid out like an eye size W×H (from the render scale; the eyes render
+    /// at exactly that size), and the HUD is always drawn over the eye, on its panel.
     ///
     /// Computed every eye-pass frame from plain numbers (no allocation); the targets are rebuilt
     /// when it changes.
@@ -65,11 +67,20 @@ namespace LiftoffStereo3D
             Why = why;
         }
 
+        /// <summary>Each eye rendered with the headset's own view for it (immersive mode).</summary>
+        public bool Immersive => Kind == FrameKind.Immersive || Kind == FrameKind.ImmersiveEyeSwapchains;
+
+        /// <summary>The eyes go to the OpenXR layer's own swapchains, not side by side to the game plugin.</summary>
+        public bool UsesEyeSwapchains => Kind == FrameKind.EyeSwapchains || Kind == FrameKind.ImmersiveEyeSwapchains;
+
         /// <summary>The window isn't one eye's size, so the HUD (window-sized) and the eye image differ.</summary>
         public bool HudSizeDiffers => Kind != FrameKind.Stereo && (ScreenWidth != EyeWidth || ScreenHeight != EyeHeight);
 
-        /// <summary>The HUD is drawn over the full-resolution eye image (HudCompositor) instead of the eye being scaled from it.</summary>
-        public bool CompositeHud => HudSizeDiffers && HudCompositorAvailable;
+        /// <summary>
+        /// The HUD is drawn over the full-resolution eye image (HudCompositor) instead of the eye being
+        /// scaled from it; in immersive mode always, onto its panel.
+        /// </summary>
+        public bool CompositeHud => Immersive || (HudSizeDiffers && HudCompositorAvailable);
 
         private bool Reduced => Kind != FrameKind.Stereo && (EyeWidth != ChosenWidth || EyeHeight != ChosenHeight);
 
@@ -79,7 +90,23 @@ namespace LiftoffStereo3D
                                       LayerSwapchainMode mode, Note eyeSwapchainsUnavailable, bool hudCompositor)
         {
             if (chosen == Vector2Int.zero) return Squeezed(screenWidth, screenHeight, scalePercent, msaa, max, hudCompositor);
+            return FullEyes(false, screenWidth, screenHeight, scalePercent, msaa, max, chosen, mode, eyeSwapchainsUnavailable, hudCompositor);
+        }
 
+        /// <summary>
+        /// Immersive: each eye is eye (render scale × recommended size) and renders at exactly that
+        /// size (EyeResolution doesn't apply); the path to the headset is chosen as for an XR
+        /// Resolution. Only used with HUD compositing available.
+        /// </summary>
+        public static FrameLayout ForImmersive(int screenWidth, int screenHeight, int msaa, Vector2Int max, Vector2Int eye,
+                                               LayerSwapchainMode mode, Note eyeSwapchainsUnavailable)
+        {
+            return FullEyes(true, screenWidth, screenHeight, 100, msaa, max, eye, mode, eyeSwapchainsUnavailable, true);
+        }
+
+        private static FrameLayout FullEyes(bool immersive, int screenWidth, int screenHeight, int scalePercent, int msaa, Vector2Int max,
+                                            Vector2Int chosen, LayerSwapchainMode mode, Note eyeSwapchainsUnavailable, bool hudCompositor)
+        {
             bool pairFits = Fits(2 * chosen.x, chosen.y, max);
             bool wantEyeSwapchains = mode == LayerSwapchainMode.Always || (mode == LayerSwapchainMode.Auto && !pairFits);
             bool eyeSwapchains = wantEyeSwapchains && eyeSwapchainsUnavailable == Note.None;
@@ -99,7 +126,8 @@ namespace LiftoffStereo3D
             }
             // With eye swapchains the game plugin gets the left eye: if the layer can't show the eye
             // swapchains for a frame, the headset still shows that eye at the right shape.
-            FrameKind kind = eyeSwapchains ? FrameKind.EyeSwapchains : FrameKind.StereoWide;
+            FrameKind kind = immersive ? (eyeSwapchains ? FrameKind.ImmersiveEyeSwapchains : FrameKind.Immersive)
+                                       : (eyeSwapchains ? FrameKind.EyeSwapchains : FrameKind.StereoWide);
             Vector2Int frame = eyeSwapchains ? eye : new Vector2Int(2 * eye.x, eye.y);
             return new FrameLayout(kind, screenWidth, screenHeight, chosen, eye, frame, scalePercent, msaa, max, hudCompositor, why, 1f);
         }
@@ -140,17 +168,20 @@ namespace LiftoffStereo3D
         /// <summary>The "XR frame" log line: the path in use and the actual size of each eye.</summary>
         public string Describe()
         {
-            string render = $"eyes render at {RenderWidth}x{RenderHeight} ({ScalePercent}%, MSAA {Msaa})";
+            string render = Immersive ? $"eyes render at {RenderWidth}x{RenderHeight} (MSAA {Msaa})"
+                                      : $"eyes render at {RenderWidth}x{RenderHeight} ({ScalePercent}%, MSAA {Msaa})";
             string max = MaxWidth > 0 ? $"{MaxWidth}x{MaxHeight}" : "unknown";
             if (Kind == FrameKind.Stereo)
             {
                 return $"XR frame: XR Resolution = Monitor: {EyeWidth}x{EyeHeight} per eye, squeezed side by side into a {FrameWidth}x{FrameHeight} frame " +
                        $"(game window {ScreenWidth}x{ScreenHeight}, goggles max {max}) for the game's swapchain; {render}.";
             }
+            string source = Immersive ? "render scale" : "XR Resolution";
             string size = Reduced
-                ? $"{EyeWidth}x{EyeHeight} per eye, REDUCED from the XR Resolution's {ChosenWidth}x{ChosenHeight} because {ReductionReason()}"
-                : $"{EyeWidth}x{EyeHeight} per eye (full XR Resolution)";
-            string path = Kind == FrameKind.EyeSwapchains
+                ? $"{EyeWidth}x{EyeHeight} per eye, REDUCED from the {source}'s {ChosenWidth}x{ChosenHeight} because {ReductionReason()}"
+                : $"{EyeWidth}x{EyeHeight} per eye (full {source})";
+            if (Immersive) size = "immersive (each eye rendered with the headset's own view of it), " + size;
+            string path = UsesEyeSwapchains
                 ? $"path: the OpenXR layer's own swapchain per eye ({EyeWidth}x{EyeHeight} each; the game's swapchain gets the left eye)"
                 : $"path: side by side in a {FrameWidth}x{FrameHeight} frame through the game's swapchain (goggles max {max})";
             if (!Reduced && Why != Note.None) path += $"; eye swapchains not used: {Reason(Why)}";
@@ -162,13 +193,15 @@ namespace LiftoffStereo3D
         {
             if (Kind == FrameKind.Stereo)
                 return $"eyes render at {RenderWidth}x{RenderHeight}, packed {EyeWidth}x{EyeHeight} per eye into a {FrameWidth}x{FrameHeight} frame";
-            string path = Kind == FrameKind.EyeSwapchains ? "in the OpenXR layer's eye swapchains" : $"side by side in a {FrameWidth}x{FrameHeight} frame";
+            string path = UsesEyeSwapchains ? "in the OpenXR layer's eye swapchains" : $"side by side in a {FrameWidth}x{FrameHeight} frame";
+            if (Immersive) return $"immersive, eyes render at {RenderWidth}x{RenderHeight} with the headset's own views, {path}";
             return $"eyes render at {RenderWidth}x{RenderHeight}, full {EyeWidth}x{EyeHeight} per eye {path}";
         }
 
         private string WindowText()
         {
             string window = $"game window {ScreenWidth}x{ScreenHeight}";
+            if (Immersive) return window + ": the HUD is drawn at that size and onto a panel in each eye";
             if (!HudSizeDiffers) return window + " = one eye (HUD and menus at the eye's size)";
             if (CompositeHud) return window + ": the HUD is drawn at that size and scaled over each full-resolution eye";
             return window + ": HUD compositing is unavailable (built-in shader missing), so each eye is scaled from the window-sized image, with less detail";

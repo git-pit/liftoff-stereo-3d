@@ -16,14 +16,32 @@ namespace LiftoffStereo3D
         internal static ManualLogSource Log;
         internal static ConfigEntry<bool> StereoEnabled;
         internal static ConfigEntry<float> EffectStrength;
+        internal static ConfigEntry<float> ImmersiveEffectStrength;
         internal static ConfigEntry<bool> AutoIpd;
 
         /// <summary>Camera separation at 100% effect strength: an average human eye distance.</summary>
         internal const float BaseCameraSeparation = 0.064f;
         internal const float MaxEffectStrength = 300f;
 
-        /// <summary>Distance in metres between the left and right eye cameras in the game world.</summary>
+        /// <summary>
+        /// Screen mode's distance in metres between the left and right eye cameras in the game world.
+        /// Immersive mode places the eyes at the headset's eye positions instead (ImmersiveView); the
+        /// virtual screen shown while immersive can't be drawn yet uses the screen mode's strength.
+        /// </summary>
         internal static float CameraSeparation => BaseCameraSeparation * EffectStrength.Value / 100f;
+
+        /// <summary>
+        /// The 3D effect strength of the chosen mode: immersive has its own (default 100%, life-size
+        /// depth), so a strength exaggerated for the virtual screen doesn't shrink the immersive world.
+        /// </summary>
+        internal static float ActiveEffectStrength => ImmersiveView.Wanted ? ImmersiveEffectStrength.Value : EffectStrength.Value;
+
+        /// <summary>Sets the chosen mode's strength (the 3D Effect Strength slider).</summary>
+        internal static void SetActiveEffectStrength(float value)
+        {
+            if (ImmersiveView.Wanted) ImmersiveEffectStrength.Value = value;
+            else EffectStrength.Value = value;
+        }
         internal static ConfigEntry<StereoLayerMode> LayerMode;
         internal static ConfigEntry<float> ScreenSeparation;
         internal static ConfigEntry<bool> FlatMenus;
@@ -49,7 +67,14 @@ namespace LiftoffStereo3D
         internal static ConfigEntry<int> XrResolutionHeight;
         internal static ConfigEntry<string> XrAspect;
         internal static ConfigEntry<LayerSwapchainMode> LayerSwapchains;
+        internal static ConfigEntry<float> MaxScreenSize;
+        internal static ConfigEntry<int> ScreenCurve;
         internal static ConfigEntry<string> RestoreResolution;
+        internal static ConfigEntry<XrMode> Mode;
+        internal static ConfigEntry<int> ImmersiveRenderScale;
+        internal static ConfigEntry<float> ImmersiveHudSize;
+        internal static ConfigEntry<float> ImmersiveHudDistance;
+        internal static ConfigEntry<bool> ImmersiveAmbientOcclusion;
 
         private float nextStatusPoll;
         private string lastStatus;
@@ -72,16 +97,31 @@ namespace LiftoffStereo3D
             XrResolutionHeight.SettingChanged += (_, __) => XrMenuToggle.Sync();
             XrAspect.SettingChanged += (_, __) => XrMenuToggle.Sync();
             EyeLodBias.SettingChanged += (_, __) => XrMenuToggle.Sync();
+            MaxScreenSize.SettingChanged += (_, __) => ScreenSize.Recompute();
+            ScreenCurve.SettingChanged += (_, __) =>
+            {
+                ScreenSize.ApplyCurve(true);  // the screen size limit follows at its next poll
+                XrMenuToggle.Sync();
+            };
+            Mode.SettingChanged += (_, __) =>
+            {
+                Log.LogInfo($"XR mode: {Mode.Value}.");
+                XrMenuToggle.Sync();
+            };
+            ImmersiveRenderScale.SettingChanged += (_, __) => XrMenuToggle.Sync();
+            ImmersiveEffectStrength.SettingChanged += (_, __) => XrMenuToggle.Sync();
 
             string pluginDirectory = Path.GetDirectoryName(Info.Location);
             LayerBridge.Initialize(pluginDirectory);
             if (LayerBridge.Loaded) Log.LogInfo("OpenXR layer ready: " + LayerBridge.Status);
             else Log.LogError("Stereo 3D is unavailable: " + LayerBridge.LoadError);
+            ScreenSize.ApplyCurve(false);
 
             var harmony = new Harmony(Guid);
             PatchMenu(harmony);
             if (GogglesHook.Install(harmony))
             {
+                ScreenSize.Install(harmony);
                 QueuedDrawReplay.Install(harmony);
                 StereoRenderer.InstallFramePasses();
                 RenderThreadMarks.Install();
@@ -100,7 +140,8 @@ namespace LiftoffStereo3D
                 "Show the XR goggles screen in stereoscopic 3D. Same as the Stereoscopic 3D toggle in Options > XR goggles.");
             EffectStrength = Config.Bind(section, "EffectStrength", 100f,
                 new ConfigDescription("Strength of the 3D effect in percent, as set by the 3D Effect Strength slider in Options > XR goggles. " +
-                                      "100% places the eye cameras 6.4 cm apart (human eye distance); higher values exaggerate depth.",
+                                      "100% places the eye cameras 6.4 cm apart, a human eye distance (screen mode; immersive mode has [XR] ImmersiveEffectStrength); " +
+                                      "higher values exaggerate depth.",
                     new AcceptableValueRange<float>(0f, MaxEffectStrength)));
             AutoIpd = Config.Bind(section, "AutoIpd", true,
                 "Quad layer only: space the two eye screens by your eye distance (IPD) as the headset reports it, so far scenery appears at infinity.");
@@ -181,8 +222,42 @@ namespace LiftoffStereo3D
                 "How the eye images reach the headset with an XR Resolution. Auto: side by side through the game's swapchain, and the OpenXR layer's own " +
                 "swapchain per eye (Direct3D 11) when the pair is wider than the goggles allow (2160p 21:9). Always: the layer's swapchains for every XR Resolution " +
                 "(no swapchain change when menus switch to 2D). Never: pairs that are too wide are shrunk (the log says so).");
+            MaxScreenSize = Config.Bind(section, "MaxScreenSize", 120f,
+                new ConfigDescription("Largest screen size (diagonal field of view in degrees) the Screen Size slider in Options > XR goggles goes up to; the game's own limit is 60. " +
+                                      "It never goes past what your headset shows, whatever this says: the limit follows the headset's field of view, the screen's aspect and its vertical offset.",
+                    new AcceptableValueRange<float>(60f, 150f)));
+            ScreenCurve = Config.Bind(section, "ScreenCurve", 0,
+                new ConfigDescription("How much the virtual screen curves around you, in percent; same as the Screen Curve slider in Options > XR goggles. " +
+                                      "0 = flat (the game's own screen). 100 = a cylinder centred on your head (radius = the screen's distance, 2 m); in between the " +
+                                      "radius is the distance divided by the fraction (50% = 4 m). The screen keeps its horizontal field of view (its edges stay where " +
+                                      "the flat screen's are) and its aspect, so a strongly curved screen is a little shorter. Applies to the 2D screen too, not to " +
+                                      "immersive mode. Needs cylinder layers in the OpenXR runtime (SteamVR has them); without them the screen stays flat and the log says so.",
+                    new AcceptableValueRange<int>(0, 100)));
             RestoreResolution = Config.Bind(section, "RestoreResolution", "",
                 "Internal: the game window size (WxH:Mode) to put back at the next start if the game closed while an XR Resolution was applied. Leave empty.");
+            Mode = Config.Bind(section, "Mode", XrMode.Screen,
+                "How stereo 3D is shown in the headset; same as the Immersive toggle in Options > XR goggles. Screen: a virtual screen (the game's screen size and distance). " +
+                "Immersive: the image fills the headset's whole view, each eye rendered with its own field of view from its real position (life-size depth at 100% effect " +
+                "strength), and the HUD on a panel ahead of you. Head-locked like real FPV goggles. Menus and the pause screen stay on the 2D screen.");
+            ImmersiveRenderScale = Config.Bind(section, "ImmersiveRenderScale", 50,
+                new ConfigDescription("Immersive mode: each eye's render size in percent of the headset's recommended eye image size (SteamVR's, which already includes " +
+                                      "SteamVR's own resolution setting), in both directions; same as the Render Scale slider. 50% is about 1000x1000 per eye for a PSVR2 at " +
+                                      "SteamVR 100%. Larger is sharper and costs more GPU time. [XR] Resolution and Aspect don't apply to immersive eyes.",
+                    new AcceptableValueRange<int>(XrMenuToggle.RenderScaleMin, XrMenuToggle.RenderScaleMax)));
+            ImmersiveEffectStrength = Config.Bind(section, "ImmersiveEffectStrength", 100f,
+                new ConfigDescription("Immersive mode's own 3D effect strength in percent, set by the 3D Effect Strength slider while Immersive is on. " +
+                                      "100% places the eye cameras at your own eye distance as the headset reports it: life-size depth. " +
+                                      "Higher values make the world look smaller, lower values larger. [Stereo 3D] EffectStrength is the screen mode's.",
+                    new AcceptableValueRange<float>(0f, MaxEffectStrength)));
+            ImmersiveHudSize = Config.Bind(section, "ImmersiveHudSize", 50f,
+                new ConfigDescription("Immersive mode: size of the HUD panel as its diagonal field of view in degrees, centred ahead of you; it has the game window's aspect.",
+                    new AcceptableValueRange<float>(20f, 90f)));
+            ImmersiveHudDistance = Config.Bind(section, "ImmersiveHudDistance", 2f,
+                new ConfigDescription("Immersive mode: distance of the HUD panel in metres (how far away it appears in 3D).",
+                    new AcceptableValueRange<float>(0.5f, 10f)));
+            ImmersiveAmbientOcclusion = Config.Bind(section, "ImmersiveAmbientOcclusion", false,
+                "Immersive mode: keep the game's ambient occlusion (AmplifyOcclusionEffect) in the eye renders. It assumes a centred field of view, so with the " +
+                "headset's off-centre eye views its shading may sit beside the objects; off by default.");
         }
 
         // The menu methods are found by name; if a game update renames them, stereo still works
@@ -205,6 +280,8 @@ namespace LiftoffStereo3D
             ReloadConfigIfEdited();
             FrameStats.Sample();
             XrResolution.Update();
+            ScreenSize.Update();
+            ImmersiveView.Poll();
             LiftoffStereo3D.BenchmarkAB.Update();
 
             if (!LayerBridge.Loaded || Time.unscaledTime < nextStatusPoll) return;
@@ -231,7 +308,7 @@ namespace LiftoffStereo3D
             lastLogFrame = frame;
             Log.LogInfo($"OpenXR layer: {status} | goggles {StereoRenderer.GogglesState()}, frames {seen} (+{seen - lastSeen}), " +
                         $"split {split} (+{split - lastSplit}), projection fallbacks {fallbacks}" +
-                        (ipd > 0f ? $", headset IPD {ipd * 1000f:0.0} mm" : "") + EyeSwapchainCounts() + CheckpointMarkers.StatusText() +
+                        (ipd > 0f ? $", headset IPD {ipd * 1000f:0.0} mm" : "") + EyeSwapchainCounts() + CheckpointMarkers.StatusText() + ScreenSize.StatusText() +
                         $", game {fps:0} fps" + (StereoRenderer.StereoActive ? " (stereo)" : " (2D)") + " | " + FrameStats.Report() +
                         LiftoffStereo3D.BenchmarkAB.WindowLabel());
             string pacing = FrameStats.PacingReport();
@@ -285,8 +362,9 @@ namespace LiftoffStereo3D
         private static string EyeSwapchainCounts()
         {
             LayerStats stats = LayerBridge.Stats;
-            if (stats.eyeSwapchainFrames == 0 && stats.eyeSwapchainFallbacks == 0) return "";
-            return $", eye swapchain frames {stats.eyeSwapchainFrames} ({stats.eyeSwapchainWidth}x{stats.eyeSwapchainHeight}), fallbacks {stats.eyeSwapchainFallbacks}";
+            string immersive = stats.immersiveFrames > 0 ? $", immersive frames {stats.immersiveFrames}" : "";
+            if (stats.eyeSwapchainFrames == 0 && stats.eyeSwapchainFallbacks == 0) return immersive;
+            return $", eye swapchain frames {stats.eyeSwapchainFrames} ({stats.eyeSwapchainWidth}x{stats.eyeSwapchainHeight}), fallbacks {stats.eyeSwapchainFallbacks}" + immersive;
         }
 
         private void OnApplicationQuit()

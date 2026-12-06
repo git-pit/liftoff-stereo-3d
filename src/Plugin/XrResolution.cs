@@ -122,10 +122,21 @@ namespace LiftoffStereo3D
         // largest size of the eye's aspect that fits it.
         private static Vector2Int WindowFor(Vector2Int eye)
         {
-            Resolution display = Screen.currentResolution;
-            if (!capped || display.width <= 0 || display.height <= 0 || (eye.x <= display.width && eye.y <= display.height)) return eye;
-            float scale = Mathf.Min(display.width / (float)eye.x, display.height / (float)eye.y);
+            Vector2Int display = DisplaySize();
+            if (!capped || display.x <= 0 || display.y <= 0 || (eye.x <= display.x && eye.y <= display.y)) return eye;
+            float scale = Mathf.Min(display.x / (float)eye.x, display.y / (float)eye.y);
             return new Vector2Int(Mathf.Max(1, Mathf.FloorToInt(eye.x * scale)), Mathf.Max(1, Mathf.FloorToInt(eye.y * scale)));
+        }
+
+        // The monitor's own size. Not Screen.currentResolution: in a borderless full-screen window that
+        // is the game window's current size, so a cap computed from it shrank the window a little more
+        // at every XR Resolution or Aspect change (down to 32x18).
+        private static Vector2Int DisplaySize()
+        {
+            Display main = Display.main;
+            if (main != null && main.systemWidth > 0 && main.systemHeight > 0) return new Vector2Int(main.systemWidth, main.systemHeight);
+            Resolution current = Screen.currentResolution;
+            return new Vector2Int(current.width, current.height);
         }
 
         private static void RememberOriginal()
@@ -162,11 +173,11 @@ namespace LiftoffStereo3D
                 Plugin.Log.LogWarning($"XR Resolution: the game window stayed at {screen.x}x{screen.y} instead of going back to {requested.x}x{requested.y}; set it in the game's options.");
                 return;
             }
-            Resolution display = Screen.currentResolution;
-            if (!capped && (requested.x > display.width || requested.y > display.height))
+            Vector2Int display = DisplaySize();
+            if (!capped && (requested.x > display.x || requested.y > display.y))
             {
                 capped = true;
-                Plugin.Log.LogWarning($"XR Resolution: the game window didn't take {requested.x}x{requested.y}, larger than the display ({display.width}x{display.height}); " +
+                Plugin.Log.LogWarning($"XR Resolution: the game window didn't take {requested.x}x{requested.y}, larger than the display ({display.x}x{display.y}); " +
                                       "using the largest window of that aspect that fits. The eyes still render at the full XR Resolution, with the HUD drawn at the window's size.");
                 Apply(appliedEye);
                 return;

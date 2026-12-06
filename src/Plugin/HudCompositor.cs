@@ -12,6 +12,10 @@ namespace LiftoffStereo3D
     /// HUD covers; at submit that texture is drawn over the eye with ordinary alpha blending. Opaque
     /// HUD parts come out exactly; see-through parts a little fainter (their alpha builds up as the
     /// UI shader blends it). Only Unity's built-in shaders are used: no shader can be compiled at run time.
+    ///
+    /// In immersive mode the HUD texture holds the part of the eye's image under the HUD panel, and
+    /// is drawn onto that panel's corners in the eye (DrawOnto), with mipmaps: the panel is usually
+    /// much smaller in the eye than the window.
     /// </summary>
     internal static class HudCompositor
     {
@@ -70,6 +74,36 @@ namespace LiftoffStereo3D
             over.mainTexture = hud;
             over.SetPass(0);
             DrawQuad(Color.white, flip);
+        }
+
+        /// <summary>
+        /// Draws hud onto a quad of eye (already holding the 3D image) with the given corners (bottom
+        /// left, top left, top right, bottom right, 0..1 of the unflipped image, v up), flipped
+        /// vertically with the eye if asked. Generates hud's mipmaps first.
+        /// </summary>
+        public static void DrawOnto(RenderTexture hud, RenderTexture eye, Vector2[] corners, bool flip)
+        {
+            hud.GenerateMips();
+            RenderTexture.active = eye;
+            over.mainTexture = hud;
+            over.SetPass(0);
+            GL.PushMatrix();
+            GL.LoadOrtho();
+            GL.Begin(GL.QUADS);
+            GL.Color(Color.white);
+            // A flipped eye image has each point (u, v) at (u, 1 - v); the HUD's texture follows its corners.
+            Corner(corners[0], 0f, 0f, flip);
+            Corner(corners[1], 0f, 1f, flip);
+            Corner(corners[2], 1f, 1f, flip);
+            Corner(corners[3], 1f, 0f, flip);
+            GL.End();
+            GL.PopMatrix();
+        }
+
+        private static void Corner(Vector2 position, float u, float v, bool flip)
+        {
+            GL.TexCoord2(u, v);
+            GL.Vertex3(position.x, flip ? 1f - position.y : position.y, 0f);
         }
 
         private static void DrawQuad(Color color, bool flip)

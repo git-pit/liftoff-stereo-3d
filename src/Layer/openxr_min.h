@@ -59,11 +59,13 @@ typedef enum XrStructureType {
     XR_TYPE_FRAME_WAIT_INFO = 33,
     XR_TYPE_COMPOSITION_LAYER_PROJECTION = 35,
     XR_TYPE_COMPOSITION_LAYER_QUAD = 36,
+    XR_TYPE_VIEW_CONFIGURATION_VIEW = 41,
     XR_TYPE_FRAME_STATE = 44,
     XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW = 48,
     XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO = 55,
     XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO = 56,
     XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO = 57,
+    XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR = 1000017000,
     XR_TYPE_GRAPHICS_BINDING_D3D11_KHR = 1000027000,
     XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR = 1000027001,
     XR_STRUCTURE_TYPE_MAX_ENUM = 0x7FFFFFFF
@@ -146,6 +148,23 @@ typedef struct XrCompositionLayerProjection {
     const XrCompositionLayerProjectionView* views;
 } XrCompositionLayerProjection;
 
+// XR_KHR_composition_layer_cylinder: the image on the inside of a section of a vertical cylinder.
+// pose is the cylinder's centre (on its axis, which is the pose's y axis); the visible section is
+// centred on the pose's -z direction, centralAngle wide (radians), and its height is
+// radius * centralAngle / aspectRatio.
+typedef struct XrCompositionLayerCylinderKHR {
+    XrStructureType type;
+    const void* next;
+    XrCompositionLayerFlags layerFlags;
+    XrSpace space;
+    XrEyeVisibility eyeVisibility;
+    XrSwapchainSubImage subImage;
+    XrPosef pose;
+    float radius;
+    float centralAngle;
+    float aspectRatio;
+} XrCompositionLayerCylinderKHR;
+
 typedef struct XrFrameEndInfo {
     XrStructureType type;
     const void* next;
@@ -175,6 +194,17 @@ typedef struct XrView {
     XrPosef pose;
     XrFovf fov;
 } XrView;
+
+typedef struct XrViewConfigurationView {
+    XrStructureType type;
+    void* next;
+    uint32_t recommendedImageRectWidth;
+    uint32_t maxImageRectWidth;
+    uint32_t recommendedImageRectHeight;
+    uint32_t maxImageRectHeight;
+    uint32_t recommendedSwapchainSampleCount;
+    uint32_t maxSwapchainSampleCount;
+} XrViewConfigurationView;
 
 typedef struct XrFrameWaitInfo {
     XrStructureType type;
@@ -278,6 +308,10 @@ typedef XrResult(XRAPI_PTR* PFN_xrWaitSwapchainImage)(XrSwapchain swapchain, con
 typedef XrResult(XRAPI_PTR* PFN_xrLocateViews)(XrSession session, const XrViewLocateInfo* viewLocateInfo,
                                                XrViewState* viewState, uint32_t viewCapacityInput,
                                                uint32_t* viewCountOutput, XrView* views);
+typedef XrResult(XRAPI_PTR* PFN_xrEnumerateViewConfigurationViews)(XrInstance instance, XrSystemId systemId,
+                                                                   XrViewConfigurationType viewConfigurationType,
+                                                                   uint32_t viewCapacityInput, uint32_t* viewCountOutput,
+                                                                   XrViewConfigurationView* views);
 typedef XrResult(XRAPI_PTR* PFN_xrCreateSession)(XrInstance instance, const XrSessionCreateInfo* createInfo,
                                                  XrSession* session);
 typedef XrResult(XRAPI_PTR* PFN_xrDestroySession)(XrSession session);
@@ -359,6 +393,8 @@ typedef struct XrApiLayerCreateInfo {
 
 static_assert(sizeof(XrCompositionLayerQuad) == 112, "XrCompositionLayerQuad layout");
 static_assert(offsetof(XrCompositionLayerQuad, subImage) == 40, "XrCompositionLayerQuad layout");
+static_assert(sizeof(XrCompositionLayerCylinderKHR) == 112, "XrCompositionLayerCylinderKHR layout");
+static_assert(offsetof(XrCompositionLayerCylinderKHR, radius) == 100, "XrCompositionLayerCylinderKHR layout");
 static_assert(sizeof(XrCompositionLayerProjectionView) == 96, "XrCompositionLayerProjectionView layout");
 static_assert(sizeof(XrFrameEndInfo) == 40, "XrFrameEndInfo layout");
 static_assert(sizeof(XrView) == 64, "XrView layout");

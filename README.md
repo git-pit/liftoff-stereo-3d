@@ -46,6 +46,50 @@ In Options > Graphics > XR Goggles, with **Enable XR goggles** on:
   when you pick Monitor, and when the game quits.
 - **XR Aspect** (with an XR Resolution): 4:3, 16:9 or 21:9; each eye is rows × aspect wide
   (1280x720 at 720p 16:9).
+- **Screen size** (the game's own slider): up to `[XR] MaxScreenSize` (default 120°, the game
+  stops at 60°), but never larger than fits inside your headset's view.
+- **Screen Curve** (hidden while Immersive is on): Flat to 100% in 5% steps, `[XR] ScreenCurve`
+  (default 0 = flat). 100% bends the screen into a cylinder centred on your head; in between the
+  radius is the screen distance divided by the fraction (50% = 4 m). The edges stay where the flat
+  screen's are; the 2D screen curves too. Needs cylinder layers in the OpenXR runtime (SteamVR has
+  them); otherwise the screen stays flat and the log says so.
+- **Immersive** (shown while stereo is on): see below.
+
+### Immersive mode
+
+With **Immersive** on (`[XR] Mode = Immersive`), the game fills the headset's whole view instead of
+a virtual screen:
+
+- **View**: each eye is rendered with that eye's own field of view and from its real position, as
+  the headset reports them (off-centre per eye, like any VR game). It stays **head-locked**, like
+  real FPV goggles: the image moves with your head.
+- **Depth**: 100% 3D Effect Strength puts the eye cameras at your own eye distance, so the world is
+  life-size. Immersive has its own strength (`[XR] ImmersiveEffectStrength`, default 100%), and
+  the slider adjusts whichever mode is on. That way a strength exaggerated for the screen mode
+  doesn't shrink the immersive world.
+- **Render Scale** replaces XR Resolution and XR Aspect while Immersive is on
+  (`[XR] ImmersiveRenderScale`, default 50%). Each eye renders at that percentage of SteamVR's
+  recommended eye image, which already includes SteamVR's own resolution setting. The log shows
+  the size, e.g. `3400x3468 ... Render Scale 50% renders 1700x1734 per eye`.
+- **HUD**: drawn on a panel ahead of you, `[XR] ImmersiveHudSize` (default 50° diagonal) at
+  `[XR] ImmersiveHudDistance` (default 2 m). Checkpoint markers sit on their gates. The HUD panel
+  assumes parallel eye views; on headsets with canted displays (e.g. Pimax), turn on parallel
+  projections in the headset's software.
+- **Effects**: effects that assume a centred view are off for the eyes: ambient occlusion
+  (`[XR] ImmersiveAmbientOcclusion = true` keeps it), temporal anti-aliasing and the fisheye lens.
+- **Menus and the pause screen** stay on the 2D screen.
+
+Measured on Marina Bay at 120 Hz, the game's LOD: screen 720p 94 fps; immersive 25–50% 106–107 fps
+(limited by draw calls, not resolution); 75% 88 fps (GPU-bound).
+
+### Screen size and the headset's view
+
+The screen can never be larger than the headset shows. From the headset's real per-eye field of
+view, the screen's aspect, its vertical offset and its curve, the plugin works out the largest
+screen that fits in both eyes. The game's Screen Size slider stops there; on a PSVR2 that is 93° at
+16:9, 80° at ±20° offset. It is logged as `Screen size: the headset fits a screen of X° ...`. The
+OpenXR layer also shrinks any screen that would still reach past the view; the status line counts
+those frames (`shrunk to fit the headset`).
 
 The same settings are `[XR] Resolution` and `[XR] Aspect` in the config. Each choice is logged as
 `XR frame: ...` with the actual size of each eye and how it reaches the headset:
@@ -127,7 +171,7 @@ Per-eye XR Resolution:
 | 480p 4:3 (640x480) | side by side 1280x480 | 120 | 0–1 of 1200 | 8.34 ms |
 | 720p 16:9 (1280x720) | side by side 2560x720 | **120** | 0–2 of 1200 | 8.35 ms |
 | 1440p 21:9 (3360x1440) | side by side, window capped 2880x1234 | 85 | ~10% | 11.8 ms |
-| 2160p 16:9 (3840x2160) | side by side, window capped 2193x1234 | 60 | ~7% | 16.8 ms |
+| 2160p 16:9 (3840x2160) | side by side, window capped 2193x1234 (too small: that run hit the window-shrinking bug fixed on 2026-12-06) | 60 | ~7% | 16.8 ms |
 | 2160p 21:9 (5040x2160) | layer eye swapchains | 50 | ~0.2% | 20.0 ms |
 
 Monitor mode (1440x1440 per eye on that display):

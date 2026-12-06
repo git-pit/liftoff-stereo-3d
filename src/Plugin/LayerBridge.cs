@@ -24,6 +24,9 @@ namespace LiftoffStereo3D
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void GetCountersFn(out ulong framesSeen, out ulong framesSplit, out ulong projectionFallbacks, out ulong framesEmpty);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void GetStatsFn(ref LayerStats stats, int size);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int GetFrameSegmentsFn(int clock, [Out] double[] ms, int count);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int GetEyeViewsFn([Out] float[] fov2, [Out] float[] pose2);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int GetRecommendedEyeSizeFn(out int width, out int height);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate void SetScreenCurveFn(float curve);
 
         private static IsActiveFn isActive;
         private static SetOptionsFn setOptions;
@@ -32,6 +35,10 @@ namespace LiftoffStereo3D
         private static GetCountersFn getCounters;
         private static GetStatsFn getStats;
         private static GetFrameSegmentsFn getFrameSegments;
+        private static GetEyeViewsFn getEyeViews;
+        private static GetRecommendedEyeSizeFn getRecommendedEyeSize;
+        private static SetScreenCurveFn setScreenCurve;
+        private static IsActiveFn hasCylinderLayers;
         private static readonly byte[] statusBuffer = new byte[512];
         private static readonly int statsSize = Marshal.SizeOf(typeof(LayerStats));
         private static LayerStats stats;
@@ -81,6 +88,10 @@ namespace LiftoffStereo3D
                 getCounters = Bind<GetCountersFn>(module, "LS3D_GetCounters");
                 getStats = Bind<GetStatsFn>(module, "LS3D_GetStats");
                 getFrameSegments = Bind<GetFrameSegmentsFn>(module, "LS3D_GetFrameSegments");
+                getEyeViews = Bind<GetEyeViewsFn>(module, "LS3D_GetEyeViews");
+                getRecommendedEyeSize = Bind<GetRecommendedEyeSizeFn>(module, "LS3D_GetRecommendedEyeSize");
+                setScreenCurve = Bind<SetScreenCurveFn>(module, "LS3D_SetScreenCurve");
+                hasCylinderLayers = Bind<IsActiveFn>(module, "LS3D_HasCylinderLayers");
                 RenderEventAndDataFunc = Bind<GetRenderEventFuncFn>(module, "LS3D_GetRenderEventAndDataFunc")();
             }
             catch (Exception e)
@@ -126,7 +137,9 @@ namespace LiftoffStereo3D
         public const int EventNextFrameMono = 0x4C533300;
         public const int EventNextFrameStereo = 0x4C533301;
         public const int EventNextFrameStereoWide = 0x4C533302;
+        public const int EventNextFrameImmersive = 0x4C533303;
         public const int EventNextFrameEyeSwapchains = 0x4C533304;
+        public const int EventNextFrameImmersiveEyeSwapchains = 0x4C533305;
 
         public static int EventFor(FrameKind kind)
         {
@@ -135,6 +148,8 @@ namespace LiftoffStereo3D
                 case FrameKind.Stereo: return EventNextFrameStereo;
                 case FrameKind.StereoWide: return EventNextFrameStereoWide;
                 case FrameKind.EyeSwapchains: return EventNextFrameEyeSwapchains;
+                case FrameKind.Immersive: return EventNextFrameImmersive;
+                case FrameKind.ImmersiveEyeSwapchains: return EventNextFrameImmersiveEyeSwapchains;
                 default: return EventNextFrameMono;
             }
         }
@@ -177,8 +192,42 @@ namespace LiftoffStereo3D
             if (Loaded) setOptions((int)mode, screenSeparation, autoIpd ? 1 : 0);
         }
 
+        /// <summary>
+        /// How much the layer curves every screen it shows (2D frames and each eye's screen): 0 flat,
+        /// 1 a cylinder around the head (radius = the screen's distance; distance / curve in between).
+        /// Only while CylinderLayers; the layer keeps the value across OpenXR instances.
+        /// </summary>
+        public static void SetScreenCurve(float curve)
+        {
+            if (Loaded) setScreenCurve(curve);
+        }
+
+        /// <summary>True when the game's OpenXR instance has cylinder layers (XR_KHR_composition_layer_cylinder), so screens can be curved.</summary>
+        public static bool CylinderLayers => Loaded && hasCylinderLayers() != 0;
+
         /// <summary>The eye distance (IPD) in metres the headset last reported, or 0.</summary>
         public static float MeasuredIpd => Loaded ? getMeasuredIpd() : 0f;
+
+        /// <summary>
+        /// Copies the headset's eye views as the layer last located them, left eye then right, in the
+        /// head's view space (OpenXR axes: x right, y up, -z ahead): fov gets 4 floats per eye
+        /// (XrFovf: left, right, up, down, in radians, left and down negative), pose 7 (XrPosef:
+        /// orientation x, y, z, w, then position x, y, z in metres). Returns false, leaving the arrays
+        /// as they were, while there are none (before the headset's first frame of a session).
+        /// No allocation: the arrays are pinned.
+        /// </summary>
+        public static bool GetEyeViews(float[] fov, float[] pose) => Loaded && getEyeViews(fov, pose) != 0;
+
+        /// <summary>
+        /// The OpenXR runtime's recommended image size per eye for the current session (it already
+        /// includes the runtime's own resolution setting, e.g. SteamVR's), as the layer recorded it
+        /// when the session was created. False, with zeros, while unknown.
+        /// </summary>
+        public static bool GetRecommendedEyeSize(out int width, out int height)
+        {
+            width = height = 0;
+            return Loaded && getRecommendedEyeSize(out width, out height) != 0;
+        }
 
         public static string Status
         {
@@ -238,6 +287,10 @@ namespace LiftoffStereo3D
         StereoWide,
         /// <summary>The eyes go to the layer's own swapchains; the game plugin gets the left eye's image.</summary>
         EyeSwapchains,
+        /// <summary>Immersive: side by side, each half an eye image rendered with that eye's own view (shown as a projection layer).</summary>
+        Immersive,
+        /// <summary>Immersive eye images in the layer's own swapchains; the game plugin gets the left eye's image.</summary>
+        ImmersiveEyeSwapchains,
     }
 
     /// <summary>Mirror of the layer's EyeSwapchainState (LS3D_Stats.eyeSwapchainState).</summary>
@@ -268,6 +321,8 @@ namespace LiftoffStereo3D
         public int gpuTimingState;
         public ulong rtSlowFrames, gpuSlowFrames;
         public double blockedWaitFrameMs;
+        public ulong screenClamps;
+        public ulong immersiveFrames;
     }
 
     /// <summary>The frame sets of LS3D_GetFrameSegments: all frames or only the slow ones, on each clock.</summary>

@@ -17,6 +17,11 @@ namespace LiftoffStereo3D
     /// Per frame: Collect once before the eyes; then for each eye CaptureEye (with the camera the
     /// game projects markers with, as moved for that eye) followed by Draw into that eye's HUD
     /// texture. Not tied to the virtual-screen renderer: any per-eye camera works.
+    ///
+    /// In immersive mode the HUD is only a panel in the middle of each eye's view, while the gates
+    /// can be anywhere in it: there DrawInEye first draws the on-screen markers straight into the
+    /// eye's 3D image, where the eye camera sees the gate (at the HUD panel's scale), and Draw then
+    /// adds only the edge arrows to the HUD, at the panel's edges.
     /// </summary>
     internal static class CheckpointMarkers
     {
@@ -51,7 +56,7 @@ namespace LiftoffStereo3D
         private static bool failed, loggedFisheye;
         private static string logContext;
 
-        private static bool eyeCaptured;
+        private static bool eyeCaptured, drawnInEye;
         private static Matrix4x4 eyeView, eyeProjection;
         private static float eyeOffset;
 
@@ -71,8 +76,11 @@ namespace LiftoffStereo3D
             }
         }
 
-        /// <summary>Call once per stereo frame, before the eyes: hides the game's marker images and reads where they are.</summary>
-        public static void Collect()
+        /// <summary>
+        /// Call once per stereo frame, before the eyes: hides the game's marker images and reads where
+        /// they are. immersive: the frame is drawn immersive (the eye renders switch the fisheye off).
+        /// </summary>
+        public static void Collect(bool immersive)
         {
             count = atDepthCount = 0;
             eyeCaptured = false;
@@ -80,7 +88,7 @@ namespace LiftoffStereo3D
             LoopProfiler.Begin("markers");
             try
             {
-                if (!FindGameObjects()) return;
+                if (!FindGameObjects(immersive)) return;
                 foreach (KeyValuePair<RaceCheckpoint, CheckpointTracker> pair in trackersOf(manager))
                 {
                     if (pair.Key != null && pair.Value != null && pair.Value.gameObject.activeInHierarchy) Add(pair.Key, pair.Value);
@@ -98,7 +106,7 @@ namespace LiftoffStereo3D
         }
 
         // The game's marker manager and camera; looked up at most once a second while missing.
-        private static bool FindGameObjects()
+        private static bool FindGameObjects(bool immersive)
         {
             if ((manager == null || twin == null) && Time.unscaledTime >= nextSearch)
             {
@@ -111,8 +119,9 @@ namespace LiftoffStereo3D
                 Release("the race's markers are gone");
                 return false;
             }
-            // The fisheye lens moves the markers to where it bends the gates; that isn't a plain camera projection.
-            bool fisheye = twin.Fisheye != null && twin.Fisheye.enabled;
+            // The fisheye lens moves the markers to where it bends the gates; that isn't a plain camera
+            // projection. In immersive mode the eye renders switch the lens off, so it doesn't count.
+            bool fisheye = !immersive && twin.Fisheye != null && twin.Fisheye.enabled;
             if (fisheye && !loggedFisheye) Plugin.Log.LogInfo("Checkpoint markers stay at HUD depth while the fisheye lens is on.");
             loggedFisheye = fisheye;
             if (fisheye) Release("fisheye lens on");
@@ -229,9 +238,85 @@ namespace LiftoffStereo3D
             finally
             {
                 GL.PopMatrix();
-                eyeCaptured = false;
+                eyeCaptured = drawnInEye = false;
                 LoopProfiler.End("markers");
             }
+        }
+
+        /// <summary>
+        /// Immersive mode: draws the on-screen markers into the eye's 3D image (target, before the HUD
+        /// goes on), each where the captured eye camera sees its gate, scaled by hudScale (eye pixels
+        /// per window pixel on the HUD panel). Draw then skips them.
+        /// </summary>
+        public static void DrawInEye(RenderTexture target, float hudScale)
+        {
+            if (atDepthCount == 0 || !eyeCaptured) return;
+            LoopProfiler.Begin("markers");
+            RenderTexture.active = target;
+            GL.PushMatrix();
+            try
+            {
+                GL.LoadPixelMatrix(0f, target.width, 0f, target.height);
+                DrawAtGates(target.width, target.height, hudScale);
+                drawnInEye = true;
+            }
+            catch (Exception e)
+            {
+                Fail(e);
+            }
+            finally
+            {
+                GL.PopMatrix();
+                LoopProfiler.End("markers");
+            }
+        }
+
+        // The on-screen markers at their gates in the eye's image. The view and projection are the
+        // eye camera's own (immersive: off-centre), so the point is exactly where the gate is drawn.
+        private static void DrawAtGates(float width, float height, float scale)
+        {
+            Texture bound = null;
+            bool open = false;
+            try
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    ref Marker m = ref markers[i];
+                    Vector3 v = eyeView.MultiplyPoint3x4(m.Target);
+                    if (!m.AtDepth || v.z >= 0f) continue;  // behind the eye: the game shows an arrow by then
+                    Vector3 ndc = eyeProjection.MultiplyPoint(v);
+                    Vector2 centre = 0.25f * (m.BottomLeft + m.TopLeft + m.TopRight + m.BottomRight);
+                    Vector2 half = 0.5f * scale * new Vector2(Mathf.Abs(m.BottomRight.x - m.BottomLeft.x), Mathf.Abs(m.TopLeft.y - m.BottomLeft.y));
+                    // Kept inside the image, like the game keeps markers on its screen.
+                    var at = new Vector2(Mathf.Clamp((ndc.x * 0.5f + 0.5f) * width, half.x, Mathf.Max(half.x, width - half.x)),
+                                         Mathf.Clamp((ndc.y * 0.5f + 0.5f) * height, half.y, Mathf.Max(half.y, height - half.y)));
+                    if (!ReferenceEquals(m.Texture, bound))
+                    {
+                        if (open) GL.End();
+                        bound = m.Texture;
+                        material.mainTexture = bound;
+                        material.SetPass(0);
+                        GL.Begin(GL.QUADS);
+                        open = true;
+                    }
+                    GL.Color(m.Color);
+                    ScaledVertex(m.BottomLeft, centre, at, scale, m.Uv.x, m.Uv.y);
+                    ScaledVertex(m.TopLeft, centre, at, scale, m.Uv.x, m.Uv.w);
+                    ScaledVertex(m.TopRight, centre, at, scale, m.Uv.z, m.Uv.w);
+                    ScaledVertex(m.BottomRight, centre, at, scale, m.Uv.z, m.Uv.y);
+                }
+            }
+            finally
+            {
+                if (open) GL.End();
+            }
+        }
+
+        private static void ScaledVertex(Vector2 p, Vector2 centre, Vector2 at, float scale, float u, float v)
+        {
+            GL.TexCoord2(u, v);
+            Vector2 q = at + (p - centre) * scale;
+            GL.Vertex3(q.x, q.y, 0f);
         }
 
         // One SetPass per texture change; the markers usually share one or two sprites.
@@ -244,6 +329,7 @@ namespace LiftoffStereo3D
                 for (int i = 0; i < count; i++)
                 {
                     ref Marker m = ref markers[i];
+                    if (drawnInEye && m.AtDepth) continue;  // already at its gate in the eye's image
                     if (!ReferenceEquals(m.Texture, bound))
                     {
                         if (open) GL.End();

@@ -42,6 +42,8 @@ struct LS3D_Stats {
     uint64_t rtSlowFrames;           // render-thread frames over 1.5 headset periods (their own breakdown)
     uint64_t gpuSlowFrames;          // GPU frames over 1.5 headset periods
     double blockedWaitFrameMs;       // time inside the runtime's xrWaitFrame (the game plugin's frame thread)
+    uint64_t screenClamps;           // frames whose screen reached past the headset's view and was shrunk to fit
+    uint64_t immersiveFrames;        // frames shown as an immersive projection layer (the eyes' own views)
 };
 
 static_assert(offsetof(LS3D_Stats, displayPeriodMs) == 8, "LS3D_Stats layout");
@@ -50,7 +52,9 @@ static_assert(offsetof(LS3D_Stats, appPeriodMs) == 144, "LS3D_Stats layout");
 static_assert(offsetof(LS3D_Stats, rtTimedFrames) == 160, "LS3D_Stats layout");
 static_assert(offsetof(LS3D_Stats, gpuTimingState) == 208, "LS3D_Stats layout");
 static_assert(offsetof(LS3D_Stats, rtSlowFrames) == 216, "LS3D_Stats layout");
-static_assert(sizeof(LS3D_Stats) == 240, "LS3D_Stats layout");
+static_assert(offsetof(LS3D_Stats, screenClamps) == 240, "LS3D_Stats layout");
+static_assert(offsetof(LS3D_Stats, immersiveFrames) == 248, "LS3D_Stats layout");
+static_assert(sizeof(LS3D_Stats) == 256, "LS3D_Stats layout");
 
 // LS3D_GetFrameSegments sets: all frames or only the slow ones, on each clock.
 const int kClockRenderThread = 0;

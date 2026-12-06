@@ -42,12 +42,16 @@ std::vector<XrStructureType> g_receivedTypes;
 std::vector<XrCompositionLayerProjectionView> g_receivedViews;
 bool g_viewsValid = true;
 float g_eyeHalfIpd = 0.032f;
+// Each eye sees further outwards than towards the nose, like a real headset (radians: left, right, up, down).
+const XrFovf kEyeFov[2] = {{-0.9f, 0.7f, 0.8f, -0.85f}, {-0.7f, 0.9f, 0.8f, -0.85f}};
 DWORD g_endFrameSleepMs = 0;
 DWORD g_waitImageSleepMs = 0;
 DWORD g_waitFrameSleepMs = 0;
 XrFrameState g_nextFrameState = {XR_TYPE_FRAME_STATE, nullptr, 0, 0, 1};  // what the fake xrWaitFrame returns
 bool g_runtimeHasRefreshRate = true;      // the fake runtime offers XR_FB_display_refresh_rate
 bool g_refreshRateEnabled = false;        // the instance was created with it
+bool g_runtimeHasCylinder = true;         // the fake runtime offers XR_KHR_composition_layer_cylinder
+bool g_cylinderEnabled = false;           // the instance was created with it
 std::vector<std::string> g_instanceExtensions;  // what the last xrCreateInstance asked for
 int g_instanceCreations = 0;
 
@@ -61,7 +65,10 @@ XrResult XRAPI_CALL Fake_xrEndFrame(XrSession session, const XrFrameEndInfo* inf
         const XrCompositionLayerBaseHeader* layer = info->layers[i];
         g_receivedTypes.push_back(layer->type);
         size_t size = layer->type == XR_TYPE_COMPOSITION_LAYER_QUAD ? sizeof(XrCompositionLayerQuad)
-                                                                      : sizeof(XrCompositionLayerProjection);
+                      : layer->type == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR ? sizeof(XrCompositionLayerCylinderKHR)
+                                                                              : sizeof(XrCompositionLayerProjection);
+        // A cylinder layer is only valid on an instance with the extension enabled.
+        if (layer->type == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR) CHECK(g_cylinderEnabled);
         const unsigned char* bytes = reinterpret_cast<const unsigned char*>(layer);
         g_received.emplace_back(bytes, bytes + size);
         if (layer->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
@@ -83,7 +90,29 @@ XrResult XRAPI_CALL Fake_xrLocateViews(XrSession, const XrViewLocateInfo* info, 
     for (int eye = 0; eye < 2; ++eye) {
         views[eye].pose.orientation = {0, 0, 0, 1};
         views[eye].pose.position = {eye == 0 ? -g_eyeHalfIpd : g_eyeHalfIpd, 0, 0};
-        views[eye].fov = {-0.8f, 0.8f, 0.8f, -0.8f};
+        views[eye].fov = kEyeFov[eye];
+    }
+    return XR_SUCCESS;
+}
+
+// The runtime's recommended eye image size; the right eye's is a little narrower, so the layer
+// must take the larger of the two.
+const uint32_t kRecommendedWidth = 1800, kRecommendedHeight = 1900;
+XrSystemId g_viewConfigurationSystem = 0;  // the system the layer last asked about
+
+XrResult XRAPI_CALL Fake_xrEnumerateViewConfigurationViews(XrInstance instance, XrSystemId system, XrViewConfigurationType type,
+                                                           uint32_t capacity, uint32_t* count, XrViewConfigurationView* views) {
+    CHECK(instance == kInstance && type == XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO && count);
+    g_viewConfigurationSystem = system;
+    *count = 2;
+    if (capacity == 0) return XR_SUCCESS;
+    if (capacity < 2) return -11;  // XR_ERROR_SIZE_INSUFFICIENT
+    for (uint32_t i = 0; i < 2; ++i) {
+        CHECK(views[i].type == XR_TYPE_VIEW_CONFIGURATION_VIEW);
+        views[i].recommendedImageRectWidth = i == 0 ? kRecommendedWidth : kRecommendedWidth - 20;
+        views[i].recommendedImageRectHeight = kRecommendedHeight;
+        views[i].maxImageRectWidth = views[i].maxImageRectHeight = 8192;
+        views[i].recommendedSwapchainSampleCount = views[i].maxSwapchainSampleCount = 1;
     }
     return XR_SUCCESS;
 }
@@ -208,6 +237,7 @@ XrResult XRAPI_CALL Fake_xrGetInstanceProcAddr(XrInstance, const char* name, PFN
     const Function functions[] = {
         {"xrEndFrame", reinterpret_cast<PFN_xrVoidFunction>(&Fake_xrEndFrame)},
         {"xrLocateViews", reinterpret_cast<PFN_xrVoidFunction>(&Fake_xrLocateViews)},
+        {"xrEnumerateViewConfigurationViews", reinterpret_cast<PFN_xrVoidFunction>(&Fake_xrEnumerateViewConfigurationViews)},
         {"xrWaitFrame", reinterpret_cast<PFN_xrVoidFunction>(&Fake_xrWaitFrame)},
         {"xrWaitSwapchainImage", reinterpret_cast<PFN_xrVoidFunction>(&Fake_xrWaitSwapchainImage)},
         {"xrCreateSession", reinterpret_cast<PFN_xrVoidFunction>(&Fake_xrCreateSession)},
@@ -239,10 +269,14 @@ XrResult XRAPI_CALL Fake_xrCreateApiLayerInstance(const XrInstanceCreateInfo* cr
     CHECK(create && create->type == XR_TYPE_INSTANCE_CREATE_INFO);
     ++g_instanceCreations;
     g_instanceExtensions.assign(create->enabledExtensionNames, create->enabledExtensionNames + create->enabledExtensionCount);
-    bool refreshRate = false;
-    for (const std::string& name : g_instanceExtensions) refreshRate = refreshRate || name == "XR_FB_display_refresh_rate";
-    if (refreshRate && !g_runtimeHasRefreshRate) return XR_ERROR_EXTENSION_NOT_PRESENT;
+    bool refreshRate = false, cylinder = false;
+    for (const std::string& name : g_instanceExtensions) {
+        refreshRate = refreshRate || name == "XR_FB_display_refresh_rate";
+        cylinder = cylinder || name == "XR_KHR_composition_layer_cylinder";
+    }
+    if ((refreshRate && !g_runtimeHasRefreshRate) || (cylinder && !g_runtimeHasCylinder)) return XR_ERROR_EXTENSION_NOT_PRESENT;
     g_refreshRateEnabled = refreshRate;
+    g_cylinderEnabled = cylinder;
     *instance = kInstance;
     return XR_SUCCESS;
 }
@@ -300,9 +334,15 @@ typedef void(__stdcall* PFN_RenderEvent)(int);
 typedef void(__stdcall* PFN_RenderEventAndData)(int, void*);
 typedef void (*PFN_SetOptions)(int, float, int);
 typedef int (*PFN_GetStatus)(char*, int);
+typedef int (*PFN_GetEyeViews)(XrFovf*, XrPosef*);
+typedef int (*PFN_GetRecommendedEyeSize)(int*, int*);
+typedef void (*PFN_GetCounters)(uint64_t*, uint64_t*, uint64_t*, uint64_t*);
+typedef void (*PFN_SetScreenCurve)(float);
+typedef int (*PFN_HasCylinderLayers)();
 
 // Render events of the plugin: frame marks, and eye copies for the layer's eye swapchains.
 const int kMono = 0x4C533300, kStereo = 0x4C533301, kWide = 0x4C533302, kEyeSwapchains = 0x4C533304;
+const int kImmersive = 0x4C533303, kImmersiveEyeSwapchains = 0x4C533305;
 const int kCopyLeftEye = 0x4C533320, kCopyRightEye = 0x4C533321;
 
 // The layer's functions the tests drive (hooks as the game plugin gets them from the loader).
@@ -502,6 +542,107 @@ void TestWideFrames(const Layer& layer) {
         CHECK(Near(ReceivedQuad(0).size.width, screen.size.width) && Near(ReceivedQuad(0).size.height, screen.size.height));
     }
     layer.renderEvent(kMono);
+}
+
+bool SameFov(const XrFovf& a, const XrFovf& b) {
+    return Near(a.angleLeft, b.angleLeft) && Near(a.angleRight, b.angleRight) && Near(a.angleUp, b.angleUp) &&
+           Near(a.angleDown, b.angleDown);
+}
+
+const float kPi = 3.14159265f;
+
+// A screen as the game plugin places it: diagonalDegrees of diagonal field of view at the given
+// aspect, 2 m from the head, tilted up by pitch (radians) about the head's x axis.
+XrCompositionLayerQuad MakeScreen(int width, int height, float diagonalDegrees, float pitch = 0.0f) {
+    XrCompositionLayerQuad q = MakeQuad(width, height);
+    float aspect = (float)width / (float)height;
+    float diagonal = 2.0f * 2.0f * std::tan(diagonalDegrees * kPi / 360.0f);
+    float h = diagonal / std::sqrt(aspect * aspect + 1.0f);
+    q.size = {aspect * h, h};
+    q.pose.position = {0.0f, 2.0f * std::sin(pitch), -2.0f * std::cos(pitch)};
+    q.pose.orientation = {std::sin(pitch / 2), 0.0f, 0.0f, std::cos(pitch / 2)};
+    return q;
+}
+
+// How far inside both eyes' views every corner of a screen tilted by pitch is, in tangent units
+// (negative: a corner is outside), with both eyes seeing it where it is (as in a mono frame).
+// Worked out directly from the corners' directions, independently of the layer's plane test.
+float ViewMargin(const XrCompositionLayerQuad& q, float pitch) {
+    float margin = 1e9f;
+    for (int eye = 0; eye < 2; ++eye) {
+        XrVector3f eyePos = {eye == 0 ? -g_eyeHalfIpd : g_eyeHalfIpd, 0.0f, 0.0f};
+        for (int corner = 0; corner < 4; ++corner) {
+            float a = (corner & 1 ? 0.5f : -0.5f) * q.size.width;
+            float b = (corner & 2 ? 0.5f : -0.5f) * q.size.height;
+            float x = q.pose.position.x + a - eyePos.x;
+            float y = q.pose.position.y + b * std::cos(pitch);
+            float depth = -(q.pose.position.z + b * std::sin(pitch));
+            if (depth <= 0.0f) return -1.0f;
+            float tx = x / depth, ty = y / depth;
+            const XrFovf& fov = kEyeFov[eye];
+            margin = std::fmin(margin, std::fmin(std::tan(fov.angleRight) - tx, tx - std::tan(fov.angleLeft)));
+            margin = std::fmin(margin, std::fmin(std::tan(fov.angleUp) - ty, ty - std::tan(fov.angleDown)));
+        }
+    }
+    return margin;
+}
+
+void TestScreenClamp(const Layer& layer) {
+    // Validation 3.2's conservative bounds at 2 m: half width d * min over eyes and sides of
+    // tan(angle) - ipd/2 (the nose side, 0.7 rad, binds), half height d * tan(min(up, -down)).
+    const float halfWidthBound = 2.0f * std::tan(0.7f) - g_eyeHalfIpd;
+    const float halfHeightBound = 2.0f * std::tan(0.8f);
+
+    std::printf("screen size limit: a 150 degree screen is shrunk to fit both eyes' views, aspect kept\n");
+    layer.setOptions(0, 0.063f, 1);
+    layer.renderEvent(kMono);
+    LS3D_Stats before = ReadStats(layer.getStats);
+    XrCompositionLayerQuad huge = MakeScreen(1600, 900, 150.0f);
+    CHECK(Submit(layer.endFrame, huge) == XR_SUCCESS);
+    CHECK(g_received.size() == 1);
+    if (g_received.size() == 1) {
+        const XrCompositionLayerQuad& shown = ReceivedQuad(0);
+        CHECK(Near(shown.size.width / shown.size.height, 16.0f / 9.0f));
+        CHECK(shown.size.width / 2 <= halfWidthBound + 1e-4f && shown.size.height / 2 <= halfHeightBound + 1e-4f);
+        CHECK(shown.size.width / 2 >= halfWidthBound - 1e-3f);  // no smaller than it has to be
+        CHECK(ViewMargin(shown, 0.0f) >= -1e-4f);
+        CHECK(shown.subImage.imageRect.extent.width == 1600 && Near(shown.pose.position.z, -2.0f));
+    }
+    LS3D_Stats after = ReadStats(layer.getStats);
+    CHECK(after.screenClamps - before.screenClamps == 1);
+
+    std::printf("screen size limit: a 40 degree screen is left alone\n");
+    XrCompositionLayerQuad modest = MakeScreen(1600, 900, 40.0f);
+    CHECK(Submit(layer.endFrame, modest) == XR_SUCCESS);
+    CHECK(g_received.size() == 1 && std::memcmp(g_received[0].data(), &modest, sizeof(modest)) == 0);
+    CHECK(ReadStats(layer.getStats).screenClamps == after.screenClamps);
+
+    std::printf("screen size limit: a screen tilted 20 degrees up keeps every corner in view, the outermost on its edge\n");
+    const float pitch = 20.0f * kPi / 180.0f;
+    XrCompositionLayerQuad tilted = MakeScreen(1600, 900, 120.0f, pitch);
+    CHECK(ViewMargin(tilted, pitch) < 0.0f);
+    CHECK(Submit(layer.endFrame, tilted) == XR_SUCCESS);
+    if (g_received.size() == 1) {
+        float margin = ViewMargin(ReceivedQuad(0), pitch);
+        CHECK(margin >= -1e-4f && margin < 1e-3f);
+    }
+    CHECK(ReadStats(layer.getStats).screenClamps - after.screenClamps == 1);
+
+    std::printf("screen size limit: each eye's screen of a split frame is shrunk the same way\n");
+    layer.renderEvent(kWide);
+    XrCompositionLayerQuad wide = MakeScreen(2560, 720, 150.0f);
+    LS3D_Stats beforeWide = ReadStats(layer.getStats);
+    CHECK(Submit(layer.endFrame, wide) == XR_SUCCESS);
+    CHECK(g_received.size() == 2);
+    if (g_received.size() == 2) {
+        const XrCompositionLayerQuad& left = ReceivedQuad(0);
+        CHECK(Near(left.size.width / left.size.height, 16.0f / 9.0f));
+        CHECK(left.size.width / 2 <= halfWidthBound + 1e-4f && left.size.width / 2 >= halfWidthBound - 1e-3f);
+        CHECK(Near(ReceivedQuad(1).size.width, left.size.width));
+    }
+    CHECK(ReadStats(layer.getStats).screenClamps - beforeWide.screenClamps == 1);
+    layer.renderEvent(kMono);
+    layer.setOptions(0, 0.063f, 0);
 }
 
 ID3D11Device* CreateWarpDevice(ID3D11DeviceContext** context) {
@@ -733,14 +874,461 @@ void TestEyeSwapchains(const Layer& layer) {
     layer.renderEvent(kMono);
 }
 
+// ---- curved screen ----
+
+const XrCompositionLayerCylinderKHR& ReceivedCylinder(size_t i) {
+    return *reinterpret_cast<const XrCompositionLayerCylinderKHR*>(g_received[i].data());
+}
+
+// A point on a cylinder layer whose orientation is pitch (radians) about x: b radians around the
+// axis from the middle of the section, t metres up the axis.
+XrVector3f CylinderPoint(const XrCompositionLayerCylinderKHR& c, float pitch, float b, float t) {
+    float x = c.radius * std::sin(b), y = t, z = -c.radius * std::cos(b);
+    return {c.pose.position.x + x, c.pose.position.y + y * std::cos(pitch) - z * std::sin(pitch),
+            c.pose.position.z + y * std::sin(pitch) + z * std::cos(pitch)};
+}
+
+float CylinderHalfHeight(const XrCompositionLayerCylinderKHR& c) { return 0.5f * c.radius * c.centralAngle / c.aspectRatio; }
+
+// Like ViewMargin, for a cylinder layer both eyes see where it is: the smallest margin, in tangent
+// units, of points sampled densely along its top and bottom edges (the furthest out of any
+// vertical line), worked out from the points' directions independently of the layer's maths.
+float CurvedViewMargin(const XrCompositionLayerCylinderKHR& c, float pitch) {
+    float margin = 1e9f;
+    const int samples = 2000;
+    for (int eye = 0; eye < 2; ++eye) {
+        float eyeX = eye == 0 ? -g_eyeHalfIpd : g_eyeHalfIpd;
+        const XrFovf& fov = kEyeFov[eye];
+        for (int i = 0; i <= samples; ++i) {
+            float b = c.centralAngle * ((float)i / samples - 0.5f);
+            for (float t : {-CylinderHalfHeight(c), CylinderHalfHeight(c)}) {
+                XrVector3f p = CylinderPoint(c, pitch, b, t);
+                if (p.z >= 0.0f) return -1.0f;
+                float tx = (p.x - eyeX) / -p.z, ty = p.y / -p.z;
+                margin = std::fmin(margin, std::fmin(std::tan(fov.angleRight) - tx, tx - std::tan(fov.angleLeft)));
+                margin = std::fmin(margin, std::fmin(std::tan(fov.angleUp) - ty, ty - std::tan(fov.angleDown)));
+            }
+        }
+    }
+    return margin;
+}
+
+bool SameSubImage(const XrSwapchainSubImage& a, const XrSwapchainSubImage& b) {
+    return a.swapchain == b.swapchain && a.imageRect.offset.x == b.imageRect.offset.x && a.imageRect.offset.y == b.imageRect.offset.y &&
+           a.imageRect.extent.width == b.imageRect.extent.width && a.imageRect.extent.height == b.imageRect.extent.height &&
+           a.imageArrayIndex == b.imageArrayIndex;
+}
+
+// The right edge of a cylinder (at its middle height), seen from viewer: its horizontal angle.
+float EdgeAngleFrom(const XrCompositionLayerCylinderKHR& c, float pitch, XrVector3f viewer) {
+    XrVector3f edge = CylinderPoint(c, pitch, 0.5f * c.centralAngle, 0.0f);
+    return std::atan2(edge.x - viewer.x, -(edge.z - viewer.z));
+}
+
+// Each eye's cylinder of a split frame: the eye's half (or own image), the same shape, moved apart.
+void CheckEyeCylinders(const XrCompositionLayerQuad& quad, float eyeAspect, float radius, float separation) {
+    CHECK(g_receivedTypes.size() == 2);
+    if (g_received.size() != 2) return;
+    for (int eye = 0; eye < 2; ++eye) {
+        const XrCompositionLayerCylinderKHR& c = ReceivedCylinder(eye);
+        CHECK(g_receivedTypes[eye] == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR && c.next == nullptr);
+        CHECK(c.eyeVisibility == (eye == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT));
+        CHECK(c.space == quad.space && c.layerFlags == quad.layerFlags);
+        CHECK(Near(c.radius, radius) && Near(c.aspectRatio, eyeAspect));
+        CHECK(Near(c.pose.position.x, (eye == 0 ? -0.5f : 0.5f) * separation));
+        CHECK(Near(c.pose.position.z, quad.pose.position.z + radius, 1e-3f));
+        // Seen from its own eye's place, each cylinder is the flat eye screen's field of view wide.
+        float width = std::sqrt(Diagonal(quad.size) * Diagonal(quad.size) / (1.0f + 1.0f / (eyeAspect * eyeAspect)));
+        XrVector3f eyeAt = {c.pose.position.x, 0.0f, 0.0f};
+        CHECK(Near(EdgeAngleFrom(c, 0.0f, eyeAt), std::atan(0.5f * width / -quad.pose.position.z)));
+    }
+    const XrCompositionLayerCylinderKHR& l = ReceivedCylinder(0);
+    const XrCompositionLayerCylinderKHR& r = ReceivedCylinder(1);
+    CHECK(Near(l.centralAngle, r.centralAngle) && Near(l.pose.orientation.w, r.pose.orientation.w));
+}
+
+void TestCurvedEyeSwapchains(const Layer& layer, PFN_SetScreenCurve setScreenCurve) {
+    std::printf("curved screen: the layer's own eye swapchains are shown as a cylinder per eye\n");
+    CreateD3D11Session(layer, g_device);
+    CreateGameSwapchain(layer, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+    ID3D11Texture2D* left = MakeEyeTexture(g_device, 64, 32, 0x0a0b0c0d);
+    ID3D11Texture2D* right = MakeEyeTexture(g_device, 64, 32, 0x01020304);
+    const XrCompositionLayerQuad eyeQuad = MakeQuad(64, 32);  // the game plugin got the left eye's image
+    layer.setOptions(0, 0.063f, 0);
+    layer.renderEvent(kEyeSwapchains);
+    CopyEyes(layer, left, right);
+    setScreenCurve(0.5f);
+    CHECK(Submit(layer.endFrame, eyeQuad) == XR_SUCCESS);
+    CheckEyeCylinders(eyeQuad, 2.0f, 4.0f, 0.063f);
+    if (g_received.size() == 2) {
+        const XrSwapchainSubImage& l = ReceivedCylinder(0).subImage;
+        const XrSwapchainSubImage& r = ReceivedCylinder(1).subImage;
+        CHECK(l.swapchain != kSwapchain && r.swapchain != kSwapchain && l.swapchain != r.swapchain);
+        CHECK(l.imageRect.extent.width == 64 && r.imageRect.extent.height == 32);
+        CHECK(ShownTexel(l) == 0x0a0b0c0d && ShownTexel(r) == 0x01020304);
+    }
+    layer.renderEvent(kMono);
+    CHECK(layer.destroySession(kSession) == XR_SUCCESS);
+    left->Release();
+    right->Release();
+}
+
+void TestCurvedScreenClamp(const Layer& layer, PFN_SetScreenCurve setScreenCurve) {
+    std::printf("curved screen: a cylinder wider than the headset shows is shrunk to fit, radius and aspect kept\n");
+    layer.renderEvent(kMono);
+    setScreenCurve(1.0f);
+    LS3D_Stats before = ReadStats(layer.getStats);
+    XrCompositionLayerQuad huge = MakeScreen(1600, 900, 150.0f);
+    CHECK(Submit(layer.endFrame, huge) == XR_SUCCESS);
+    CHECK(g_receivedTypes.size() == 1 && g_receivedTypes[0] == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR);
+    if (g_received.size() == 1) {
+        const XrCompositionLayerCylinderKHR& c = ReceivedCylinder(0);
+        CHECK(Near(c.radius, 2.0f) && Near(c.aspectRatio, 16.0f / 9.0f));
+        float margin = CurvedViewMargin(c, 0.0f);
+        CHECK(margin >= -1e-4f && margin < 1e-3f);  // inside, with the outermost point on the view's edge
+    }
+    LS3D_Stats after = ReadStats(layer.getStats);
+    CHECK(after.screenClamps - before.screenClamps == 1);
+
+    std::printf("curved screen: a cylinder that fits is left alone\n");
+    XrCompositionLayerQuad modest = MakeScreen(1600, 900, 40.0f);
+    CHECK(Submit(layer.endFrame, modest) == XR_SUCCESS);
+    if (g_received.size() == 1) {
+        const XrCompositionLayerCylinderKHR& c = ReceivedCylinder(0);
+        CHECK(Near(c.centralAngle, 2.0f * std::atan(0.5f * modest.size.width / 2.0f)));  // the full size
+        CHECK(CurvedViewMargin(c, 0.0f) > 0.0f);
+    }
+    CHECK(ReadStats(layer.getStats).screenClamps == after.screenClamps);
+
+    std::printf("curved screen: a curved screen tilted 20 degrees up is shrunk to fit too\n");
+    const float pitch = 20.0f * kPi / 180.0f;
+    XrCompositionLayerQuad tilted = MakeScreen(1600, 900, 120.0f, pitch);
+    CHECK(Submit(layer.endFrame, tilted) == XR_SUCCESS);
+    if (g_received.size() == 1) {
+        float margin = CurvedViewMargin(ReceivedCylinder(0), pitch);
+        CHECK(margin >= -1e-4f && margin < 1e-3f);
+    }
+    CHECK(ReadStats(layer.getStats).screenClamps - after.screenClamps == 1);
+
+    std::printf("curved screen: each eye's cylinder of a split frame is shrunk the same way\n");
+    layer.setOptions(0, 0.063f, 1);
+    layer.renderEvent(kWide);
+    XrCompositionLayerQuad wide = MakeScreen(2560, 720, 150.0f);
+    CHECK(Submit(layer.endFrame, wide) == XR_SUCCESS);
+    CHECK(g_receivedTypes.size() == 2 && g_receivedTypes[0] == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR);
+    if (g_received.size() == 2) {
+        const XrCompositionLayerCylinderKHR& l = ReceivedCylinder(0);
+        const XrCompositionLayerCylinderKHR& r = ReceivedCylinder(1);
+        CHECK(Near(l.centralAngle, r.centralAngle) && Near(l.aspectRatio, 16.0f / 9.0f));
+        // Moved by the eye's own offset, each eye sees its cylinder as the head sees the centred one.
+        XrCompositionLayerCylinderKHR centred = l;
+        centred.pose.position.x += g_eyeHalfIpd;
+        CHECK(CurvedViewMargin(centred, 0.0f) >= -1e-4f);
+    }
+    CHECK(ReadStats(layer.getStats).screenClamps - after.screenClamps == 2);
+    layer.renderEvent(kMono);
+    layer.setOptions(0, 0.063f, 0);
+}
+
+void TestCurvedScreen(const Layer& layer, PFN_SetScreenCurve setScreenCurve) {
+    // Today's flat frames, to compare with once the curve is back at 0.
+    layer.setOptions(0, 0.063f, 0);
+    layer.renderEvent(kMono);
+    setScreenCurve(0.0f);
+    XrCompositionLayerQuad screen = MakeScreen(1600, 900, 60.0f);
+    screen.layerFlags = 0x2;
+    XrCompositionLayerQuad wide = MakeScreen(2560, 720, 60.0f);  // the game plugin sizes its quad for both eyes
+    layer.renderEvent(kWide);
+    CHECK(Submit(layer.endFrame, wide) == XR_SUCCESS);
+    std::vector<std::vector<unsigned char>> flatWide = g_received;
+    layer.renderEvent(kMono);
+
+    std::printf("curved screen: a 2D frame becomes one cylinder for both eyes, its middle where the game put the screen\n");
+    setScreenCurve(0.5f);
+    LS3D_Stats before = ReadStats(layer.getStats);
+    CHECK(Submit(layer.endFrame, screen) == XR_SUCCESS);
+    CHECK(g_receivedTypes.size() == 1 && g_receivedTypes[0] == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR);
+    if (g_received.size() == 1) {
+        const XrCompositionLayerCylinderKHR& c = ReceivedCylinder(0);
+        CHECK(c.next == nullptr && c.layerFlags == 0x2 && c.space == kSpace && c.eyeVisibility == XR_EYE_VISIBILITY_BOTH);
+        CHECK(SameSubImage(c.subImage, screen.subImage));
+        CHECK(Near(c.pose.orientation.w, 1.0f) && Near(c.pose.orientation.x, 0.0f));
+        CHECK(Near(c.radius, 4.0f));  // the screen's 2 m distance / 50%
+        CHECK(Near(c.aspectRatio, 1600.0f / 900.0f));
+        XrVector3f middle = CylinderPoint(c, 0.0f, 0.0f, 0.0f);
+        CHECK(Near(middle.x, 0.0f) && Near(middle.y, 0.0f) && Near(middle.z, -2.0f));
+        // Its edges are where the flat screen's are, as seen from the head.
+        CHECK(Near(EdgeAngleFrom(c, 0.0f, {0.0f, 0.0f, 0.0f}), std::atan(0.5f * screen.size.width / 2.0f)));
+        CHECK(c.centralAngle > 0.0f && c.centralAngle < 2.0f * std::atan(0.5f * screen.size.width / 2.0f));
+    }
+    CHECK(ReadStats(layer.getStats).screenClamps == before.screenClamps);
+    CHECK(StatusOf(layer).find("-> shown as [cylinder eyes=0 rect=1600x900 r=4.00m angle=") != std::string::npos);
+
+    std::printf("curved screen: at 100%% the cylinder is centred on the head, exactly the flat screen's field of view wide\n");
+    setScreenCurve(1.0f);
+    CHECK(Submit(layer.endFrame, screen) == XR_SUCCESS);
+    if (g_received.size() == 1) {
+        const XrCompositionLayerCylinderKHR& c = ReceivedCylinder(0);
+        CHECK(Near(c.radius, 2.0f) && Near(c.pose.position.z, 0.0f) && Near(c.pose.position.y, 0.0f));
+        CHECK(Near(c.centralAngle, 2.0f * std::atan(0.5f * screen.size.width / 2.0f)));
+        CHECK(Near(CylinderHalfHeight(c) * 2.0f, c.radius * c.centralAngle * 900.0f / 1600.0f));
+    }
+
+    std::printf("curved screen: a screen tilted up gives a cylinder tilted the same way, through the same middle\n");
+    const float pitch = 10.0f * kPi / 180.0f;
+    XrCompositionLayerQuad tilted = MakeScreen(1600, 900, 60.0f, pitch);
+    setScreenCurve(0.5f);
+    CHECK(Submit(layer.endFrame, tilted) == XR_SUCCESS);
+    if (g_received.size() == 1) {
+        const XrCompositionLayerCylinderKHR& c = ReceivedCylinder(0);
+        CHECK(Near(c.pose.orientation.x, tilted.pose.orientation.x) && Near(c.pose.orientation.w, tilted.pose.orientation.w));
+        // The axis is 4 m from the screen towards the head: 2 m behind the head, on the screen's normal.
+        CHECK(Near(c.pose.position.y, -tilted.pose.position.y) && Near(c.pose.position.z, -tilted.pose.position.z));
+        XrVector3f middle = CylinderPoint(c, pitch, 0.0f, 0.0f);
+        CHECK(Near(middle.y, tilted.pose.position.y) && Near(middle.z, tilted.pose.position.z));
+    }
+
+    std::printf("curved screen: a wide stereo frame becomes a cylinder per eye, apart by the eye separation\n");
+    layer.renderEvent(kWide);
+    CHECK(Submit(layer.endFrame, wide) == XR_SUCCESS);
+    CheckEyeCylinders(wide, 16.0f / 9.0f, 4.0f, 0.063f);
+    if (g_received.size() == 2) {
+        CHECK(SameSubImage(ReceivedCylinder(0).subImage, {kSwapchain, {{0, 0}, {1280, 720}}, 0}));
+        CHECK(SameSubImage(ReceivedCylinder(1).subImage, {kSwapchain, {{1280, 0}, {1280, 720}}, 0}));
+    }
+    CHECK(StatusOf(layer).find("-> shown as [cylinder eyes=1 rect=1280x720 r=4.00m") != std::string::npos);
+
+    std::printf("curved screen: with automatic IPD the eye cylinders are the headset's eye distance apart\n");
+    layer.setOptions(0, 0.063f, 1);
+    CHECK(Submit(layer.endFrame, wide) == XR_SUCCESS);
+    CheckEyeCylinders(wide, 16.0f / 9.0f, 4.0f, 2.0f * g_eyeHalfIpd);
+
+    std::printf("curved screen: a squeezed frame keeps the game's screen shape\n");
+    layer.setOptions(0, 0.063f, 0);
+    layer.renderEvent(kStereo);
+    XrCompositionLayerQuad squeezed = MakeScreen(3440, 1440, 60.0f);
+    CHECK(Submit(layer.endFrame, squeezed) == XR_SUCCESS);
+    CheckEyeCylinders(squeezed, 3440.0f / 1440.0f, 4.0f, 0.063f);
+    if (g_received.size() == 2) CHECK(ReceivedCylinder(1).subImage.imageRect.offset.x == 1720);
+
+    std::printf("curved screen: projection mode shows cylinders too, each moved by its eye's own offset\n");
+    layer.setOptions(1, 0.063f, 0);
+    layer.renderEvent(kWide);
+    CHECK(Submit(layer.endFrame, wide) == XR_SUCCESS);
+    CheckEyeCylinders(wide, 16.0f / 9.0f, 4.0f, 2.0f * g_eyeHalfIpd);
+    layer.setOptions(0, 0.063f, 0);
+
+    std::printf("curved screen: an immersive frame is still one projection layer\n");
+    layer.renderEvent(kImmersive);
+    CHECK(Submit(layer.endFrame, MakeQuad(2880, 1440)) == XR_SUCCESS);
+    CHECK(g_receivedTypes.size() == 1 && g_receivedTypes[0] == XR_TYPE_COMPOSITION_LAYER_PROJECTION);
+
+    std::printf("curved screen: quads already limited to one eye are left alone\n");
+    layer.renderEvent(kMono);
+    XrCompositionLayerQuad leftOnly = screen;
+    leftOnly.eyeVisibility = XR_EYE_VISIBILITY_LEFT;
+    CHECK(Submit(layer.endFrame, leftOnly) == XR_SUCCESS);
+    CHECK(g_received.size() == 1 && std::memcmp(g_received[0].data(), &leftOnly, sizeof(leftOnly)) == 0);
+
+    TestCurvedScreenClamp(layer, setScreenCurve);
+
+    std::printf("curved screen: back at 0 every frame is exactly what it was before\n");
+    setScreenCurve(0.0f);
+    layer.renderEvent(kMono);
+    CHECK(Submit(layer.endFrame, screen) == XR_SUCCESS);
+    CHECK(g_received.size() == 1 && std::memcmp(g_received[0].data(), &screen, sizeof(screen)) == 0);
+    layer.renderEvent(kWide);
+    CHECK(Submit(layer.endFrame, wide) == XR_SUCCESS);
+    CHECK(g_received == flatWide);
+    layer.renderEvent(kMono);
+
+    TestCurvedEyeSwapchains(layer, setScreenCurve);
+    setScreenCurve(0.0f);
+}
+
+// ---- immersive frames ----
+
+void TestRecommendedEyeSize(const Layer& layer, PFN_GetRecommendedEyeSize getRecommended) {
+    std::printf("recommended eye size: unknown without a session\n");
+    int width = -1, height = -1;
+    CHECK(getRecommended(&width, &height) == 0 && width == -1 && height == -1);
+
+    std::printf("recommended eye size: the runtime's, recorded when the session is created (the larger eye)\n");
+    CreateD3D11Session(layer, g_device);
+    CHECK(getRecommended(&width, &height) == 1);
+    CHECK(width == (int)kRecommendedWidth && height == (int)kRecommendedHeight);
+    CHECK(g_viewConfigurationSystem == 1);  // the session's system
+
+    std::printf("recommended eye size: unknown again once the session is destroyed\n");
+    CHECK(layer.destroySession(kSession) == XR_SUCCESS);
+    CHECK(getRecommended(&width, &height) == 0);
+}
+
+const XrCompositionLayerProjection& ReceivedProjection(size_t i) {
+    return *reinterpret_cast<const XrCompositionLayerProjection*>(g_received[i].data());
+}
+
+uint64_t ProjectionFallbacks(PFN_GetCounters getCounters) {
+    uint64_t fallbacks = 0;
+    getCounters(nullptr, nullptr, &fallbacks, nullptr);
+    return fallbacks;
+}
+
+// Each view is the located eye's own: its asymmetric field of view and its position.
+void CheckImmersiveViews() {
+    CHECK(g_receivedViews.size() == 2);
+    if (g_receivedViews.size() != 2) return;
+    for (int eye = 0; eye < 2; ++eye) {
+        const XrCompositionLayerProjectionView& v = g_receivedViews[eye];
+        CHECK(v.type == XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW);
+        CHECK(SameFov(v.fov, kEyeFov[eye]));
+        CHECK(Near(v.pose.position.x, eye == 0 ? -g_eyeHalfIpd : g_eyeHalfIpd) && Near(v.pose.orientation.w, 1.0f));
+    }
+}
+
+void TestImmersive(const Layer& layer, PFN_GetCounters getCounters) {
+    std::printf("immersive: a frame becomes one projection layer with each eye's located view, in the quad's space\n");
+    layer.setOptions(0, 0.063f, 1);  // the screen's split settings play no part
+    layer.renderEvent(kMono);
+    XrCompositionLayerQuad frame = MakeQuad(2880, 1440);
+    frame.layerFlags = 0x2;
+    CHECK(Submit(layer.endFrame, frame) == XR_SUCCESS);  // a menu frame: locates the eye views
+    layer.renderEvent(kImmersive);
+    LS3D_Stats before = ReadStats(layer.getStats);
+    uint64_t fallbacks = ProjectionFallbacks(getCounters);
+    CHECK(Submit(layer.endFrame, frame) == XR_SUCCESS);
+    CHECK(g_receivedTypes.size() == 1 && g_receivedTypes[0] == XR_TYPE_COMPOSITION_LAYER_PROJECTION);
+    if (g_received.size() == 1) {
+        const XrCompositionLayerProjection& p = ReceivedProjection(0);
+        CHECK(p.space == kSpace && p.layerFlags == 0x2 && p.viewCount == 2);
+    }
+    CheckImmersiveViews();
+    if (g_receivedViews.size() == 2) {
+        for (int eye = 0; eye < 2; ++eye) {
+            const XrSwapchainSubImage& image = g_receivedViews[eye].subImage;
+            CHECK(image.swapchain == kSwapchain && image.imageRect.offset.x == eye * 1440);
+            CHECK(image.imageRect.extent.width == 1440 && image.imageRect.extent.height == 1440);
+        }
+    }
+    LS3D_Stats after = ReadStats(layer.getStats);
+    CHECK(after.immersiveFrames - before.immersiveFrames == 1);
+    CHECK(after.screenClamps == before.screenClamps);
+    CHECK(ProjectionFallbacks(getCounters) == fallbacks);
+    CHECK(StatusOf(layer).find("shown as [projection views=2 rect=1440x1440 fov=-51.6/40.1/45.8/-48.7]") != std::string::npos);
+
+    std::printf("immersive: the mark lasts; with tracking lost the cached views are kept\n");
+    g_viewsValid = false;
+    CHECK(Submit(layer.endFrame, frame) == XR_SUCCESS);
+    CHECK(g_receivedTypes.size() == 1 && g_receivedTypes[0] == XR_TYPE_COMPOSITION_LAYER_PROJECTION);
+    CheckImmersiveViews();
+    g_viewsValid = true;
+
+    std::printf("immersive: quads already limited to one eye are left alone\n");
+    XrCompositionLayerQuad leftOnly = frame;
+    leftOnly.eyeVisibility = XR_EYE_VISIBILITY_LEFT;
+    CHECK(Submit(layer.endFrame, leftOnly) == XR_SUCCESS);
+    CHECK(g_received.size() == 1 && std::memcmp(g_received[0].data(), &leftOnly, sizeof(leftOnly)) == 0);
+
+    std::printf("immersive: without eye views this session, a screen per eye (wide quads) and a projection fallback\n");
+    CHECK(layer.destroySession(kSession) == XR_SUCCESS);  // empties the eye views
+    g_viewsValid = false;
+    CHECK(Submit(layer.endFrame, frame) == XR_SUCCESS);
+    CHECK(g_receivedTypes.size() == 2 && g_receivedTypes[0] == XR_TYPE_COMPOSITION_LAYER_QUAD);
+    if (g_received.size() == 2) {
+        const XrCompositionLayerQuad& left = ReceivedQuad(0);
+        CHECK(left.eyeVisibility == XR_EYE_VISIBILITY_LEFT && ReceivedQuad(1).eyeVisibility == XR_EYE_VISIBILITY_RIGHT);
+        CHECK(left.subImage.imageRect.extent.width == 1440 && ReceivedQuad(1).subImage.imageRect.offset.x == 1440);
+        CHECK(Near(left.size.width / left.size.height, 1.0f) && Near(Diagonal(left.size), Diagonal(frame.size)));
+    }
+    CHECK(ProjectionFallbacks(getCounters) - fallbacks == 1);
+    g_viewsValid = true;
+
+    std::printf("immersive: a mono mark returns to passing frames through\n");
+    layer.renderEvent(kMono);
+    CHECK(Submit(layer.endFrame, frame) == XR_SUCCESS);
+    CHECK(g_received.size() == 1 && std::memcmp(g_received[0].data(), &frame, sizeof(frame)) == 0);
+}
+
+void TestImmersiveEyeSwapchains(const Layer& layer) {
+    std::printf("immersive: eye images in the layer's own swapchains become the projection layer's views\n");
+    CreateD3D11Session(layer, g_device);
+    CreateGameSwapchain(layer, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+    ID3D11Texture2D* left = MakeEyeTexture(g_device, 48, 40, 0x10203040);
+    ID3D11Texture2D* right = MakeEyeTexture(g_device, 48, 40, 0x50607080);
+    const XrCompositionLayerQuad eyeQuad = MakeQuad(48, 40);  // the game plugin got the left eye
+    layer.renderEvent(kImmersiveEyeSwapchains);
+    CopyEyes(layer, left, right);
+    LS3D_Stats before = ReadStats(layer.getStats);
+    CHECK(Submit(layer.endFrame, eyeQuad) == XR_SUCCESS);  // the new session's views are located first
+    CHECK(g_receivedTypes.size() == 1 && g_receivedTypes[0] == XR_TYPE_COMPOSITION_LAYER_PROJECTION);
+    CheckImmersiveViews();
+    if (g_receivedViews.size() == 2) {
+        const XrSwapchainSubImage& l = g_receivedViews[0].subImage;
+        const XrSwapchainSubImage& r = g_receivedViews[1].subImage;
+        CHECK(l.swapchain != kSwapchain && r.swapchain != kSwapchain && l.swapchain != r.swapchain);
+        CHECK(l.imageRect.offset.x == 0 && l.imageRect.extent.width == 48 && r.imageRect.extent.height == 40);
+        CHECK(ShownTexel(l) == 0x10203040 && ShownTexel(r) == 0x50607080);
+    }
+    LS3D_Stats after = ReadStats(layer.getStats);
+    CHECK(after.eyeSwapchainFrames - before.eyeSwapchainFrames == 1);
+    CHECK(after.immersiveFrames - before.immersiveFrames == 1);
+
+    std::printf("immersive: side-by-side immersive frames free the eye swapchains\n");
+    int destroyed = g_swapchainsDestroyed;
+    layer.renderEvent(kImmersive);
+    CHECK(g_swapchainsDestroyed - destroyed == 2);
+    layer.renderEvent(kMono);
+    CHECK(layer.destroySession(kSession) == XR_SUCCESS);
+    left->Release();
+    right->Release();
+}
+
+void TestCylinderFallback(const XrNegotiateApiLayerRequest& request, const Layer& layer, PFN_SetScreenCurve setScreenCurve,
+                          PFN_HasCylinderLayers hasCylinderLayers) {
+    std::printf("instance creation: a runtime without XR_KHR_composition_layer_cylinder gets only the refresh rate extension added\n");
+    g_runtimeHasCylinder = false;
+    int creations = g_instanceCreations;
+    XrInstance instance = nullptr;
+    CHECK(CreateInstanceThroughLayer(request, &instance) == XR_SUCCESS && instance == kInstance);
+    CHECK(g_instanceCreations - creations == 2);  // both, then refresh rate alone
+    CHECK(g_instanceExtensions.size() == 2 && g_instanceExtensions[1] == "XR_FB_display_refresh_rate");
+    CHECK(hasCylinderLayers() == 0);
+
+    std::printf("curved screen: without the extension screens stay flat quads, whatever the curve\n");
+    setScreenCurve(1.0f);
+    layer.setOptions(0, 0.063f, 0);
+    layer.renderEvent(kMono);
+    XrCompositionLayerQuad screen = MakeScreen(1600, 900, 60.0f);
+    CHECK(Submit(layer.endFrame, screen) == XR_SUCCESS);
+    CHECK(g_received.size() == 1 && std::memcmp(g_received[0].data(), &screen, sizeof(screen)) == 0);
+    layer.renderEvent(kWide);
+    CHECK(Submit(layer.endFrame, MakeScreen(2560, 720, 60.0f)) == XR_SUCCESS);
+    CHECK(g_receivedTypes.size() == 2 && g_receivedTypes[0] == XR_TYPE_COMPOSITION_LAYER_QUAD &&
+          g_receivedTypes[1] == XR_TYPE_COMPOSITION_LAYER_QUAD);
+    layer.renderEvent(kMono);
+
+    std::printf("instance creation: a runtime with neither extension gets the game's request unchanged\n");
+    g_runtimeHasRefreshRate = false;
+    creations = g_instanceCreations;
+    CHECK(CreateInstanceThroughLayer(request, &instance) == XR_SUCCESS && instance == kInstance);
+    CHECK(g_instanceCreations - creations == 4);  // both, each alone, then the game's own
+    CHECK(g_instanceExtensions.size() == 1 && g_instanceExtensions[0] == "XR_KHR_D3D11_enable");
+    CHECK(hasCylinderLayers() == 0);
+
+    g_runtimeHasRefreshRate = true;
+    g_runtimeHasCylinder = true;
+    setScreenCurve(0.0f);
+}
+
 void TestRefreshRateFallback(const XrNegotiateApiLayerRequest& request, const Layer& layer, PFN_xrWaitFrame waitFrame) {
-    std::printf("instance creation: a runtime without XR_FB_display_refresh_rate gets the game's request unchanged\n");
+    std::printf("instance creation: a runtime without XR_FB_display_refresh_rate gets only the cylinder extension added\n");
     g_runtimeHasRefreshRate = false;
     int creations = g_instanceCreations;
     XrInstance instance = nullptr;
     CHECK(CreateInstanceThroughLayer(request, &instance) == XR_SUCCESS && instance == kInstance);
-    CHECK(g_instanceCreations - creations == 2);
-    CHECK(g_instanceExtensions.size() == 1 && g_instanceExtensions[0] == "XR_KHR_D3D11_enable");
+    CHECK(g_instanceCreations - creations == 3);  // both, refresh rate alone, cylinder alone
+    CHECK(g_instanceExtensions.size() == 2 && g_instanceExtensions[0] == "XR_KHR_D3D11_enable" &&
+          g_instanceExtensions[1] == "XR_KHR_composition_layer_cylinder");
 
     std::printf("xrWaitFrame: without the runtime's refresh rate, the shortest period reported this session counts\n");
     CreateD3D11Session(layer, g_device);
@@ -1011,10 +1599,16 @@ int main(int argc, char** argv) {
     auto getRenderEventAndDataFunc =
         reinterpret_cast<PFN_GetRenderEventFunc>(GetProcAddress(dll, "LS3D_GetRenderEventAndDataFunc"));
     auto getFrameSegments = reinterpret_cast<PFN_GetFrameSegments>(GetProcAddress(dll, "LS3D_GetFrameSegments"));
+    auto getEyeViews = reinterpret_cast<PFN_GetEyeViews>(GetProcAddress(dll, "LS3D_GetEyeViews"));
+    auto getRecommended = reinterpret_cast<PFN_GetRecommendedEyeSize>(GetProcAddress(dll, "LS3D_GetRecommendedEyeSize"));
+    auto getCounters = reinterpret_cast<PFN_GetCounters>(GetProcAddress(dll, "LS3D_GetCounters"));
+    auto setScreenCurve = reinterpret_cast<PFN_SetScreenCurve>(GetProcAddress(dll, "LS3D_SetScreenCurve"));
+    auto hasCylinderLayers = reinterpret_cast<PFN_HasCylinderLayers>(GetProcAddress(dll, "LS3D_HasCylinderLayers"));
     CHECK(negotiate && isActive && setOptions && getRenderEventFunc && getStatus && getStats && getRenderEventAndDataFunc &&
-          getFrameSegments);
+          getFrameSegments && getEyeViews && getRecommended && getCounters && setScreenCurve && hasCylinderLayers);
     if (!negotiate || !isActive || !setOptions || !getRenderEventFunc || !getStatus || !getStats ||
-        !getRenderEventAndDataFunc || !getFrameSegments) {
+        !getRenderEventAndDataFunc || !getFrameSegments || !getEyeViews || !getRecommended || !getCounters || !setScreenCurve ||
+        !hasCylinderLayers) {
         return 1;
     }
     auto renderEvent = reinterpret_cast<PFN_RenderEvent>(getRenderEventFunc());
@@ -1037,15 +1631,17 @@ int main(int argc, char** argv) {
     CHECK(negotiate(&loaderInfo, "XR_APILAYER_other", &wrongName) != XR_SUCCESS);
     CHECK(isActive() == 0);
 
-    std::printf("instance creation: the layer adds XR_FB_display_refresh_rate to the game's extensions\n");
+    std::printf("instance creation: the layer adds XR_FB_display_refresh_rate and XR_KHR_composition_layer_cylinder to the game's extensions\n");
     XrInstance instance = nullptr;
+    CHECK(hasCylinderLayers() == 0);
     CHECK(CreateInstanceThroughLayer(request, &instance) == XR_SUCCESS);
     CHECK(instance == kInstance);
     CHECK(isActive() == 1);
-    CHECK(g_instanceCreations == 1 && g_instanceExtensions.size() == 2);
-    if (g_instanceExtensions.size() == 2)
-        CHECK(g_instanceExtensions[0] == "XR_KHR_D3D11_enable" &&
-              g_instanceExtensions[1] == "XR_FB_display_refresh_rate");
+    CHECK(g_instanceCreations == 1 && g_instanceExtensions.size() == 3);
+    if (g_instanceExtensions.size() == 3)
+        CHECK(g_instanceExtensions[0] == "XR_KHR_D3D11_enable" && g_instanceExtensions[1] == "XR_FB_display_refresh_rate" &&
+              g_instanceExtensions[2] == "XR_KHR_composition_layer_cylinder");
+    CHECK(hasCylinderLayers() == 1);
 
     PFN_xrVoidFunction fn = nullptr;
     CHECK(request.getInstanceProcAddr(instance, "xrEndFrame", &fn) == XR_SUCCESS);
@@ -1076,11 +1672,22 @@ int main(int argc, char** argv) {
     const Layer layer = {endFrame, renderEvent, renderEventAndData, setOptions, getStats,
                          getStatus, createSession, destroySession, createSwapchain};
 
+    std::printf("eye views: none before the first frame\n");
+    XrFovf eyeFov[2] = {};
+    XrPosef eyePose[2] = {};
+    CHECK(getEyeViews(eyeFov, eyePose) == 0);
+
     std::printf("mono frames pass through\n");
     XrCompositionLayerQuad screen = MakeQuad(3440, 1440);
     CHECK(Submit(endFrame, screen) == XR_SUCCESS);
     CHECK(g_received.size() == 1);
     CHECK(std::memcmp(g_received[0].data(), &screen, sizeof(screen)) == 0);
+
+    std::printf("eye views: a mono frame locates them: each eye's asymmetric field of view and its pose\n");
+    CHECK(getEyeViews(eyeFov, eyePose) == 1);
+    CHECK(SameFov(eyeFov[0], kEyeFov[0]) && SameFov(eyeFov[1], kEyeFov[1]));
+    CHECK(Near(eyePose[0].position.x, -0.032f) && Near(eyePose[1].position.x, 0.032f) && Near(eyePose[1].position.z, 0.0f));
+    CHECK(Near(eyePose[0].orientation.w, 1.0f) && Near(eyePose[1].orientation.y, 0.0f));
 
     std::printf("unknown render events change nothing\n");
     renderEvent(1);
@@ -1125,10 +1732,16 @@ int main(int argc, char** argv) {
         CHECK(Near(ReceivedQuad(0).pose.position.x, -0.034f) && Near(ReceivedQuad(1).pose.position.x, 0.034f));
     }
     if (getMeasuredIpd) CHECK(Near(getMeasuredIpd(), 0.068f));
-    std::printf("quad mode: automatic IPD falls back to the configured value without tracking\n");
+    std::printf("quad mode: automatic IPD keeps the last eye distance while tracking is lost\n");
     g_viewsValid = false;
     CHECK(Submit(endFrame, screen) == XR_SUCCESS);
+    if (g_received.size() == 2) CHECK(Near(ReceivedQuad(1).pose.position.x, 0.034f));
+    std::printf("quad mode: automatic IPD falls back to the configured value before any eye views this session\n");
+    CHECK(destroySession(kSession) == XR_SUCCESS);  // empties the eye views
+    CHECK(getEyeViews(eyeFov, eyePose) == 0);
+    CHECK(Submit(endFrame, screen) == XR_SUCCESS);
     if (g_received.size() == 2) CHECK(Near(ReceivedQuad(1).pose.position.x, 0.0315f));
+    CHECK(getEyeViews(eyeFov, eyePose) == 0);
     g_viewsValid = true;
     g_eyeHalfIpd = 0.0f;  // implausible IPD (0 mm) is ignored too
     CHECK(Submit(endFrame, screen) == XR_SUCCESS);
@@ -1173,15 +1786,24 @@ int main(int argc, char** argv) {
         CHECK(Near(l.fov.angleLeft, r.fov.angleLeft) && Near(l.fov.angleUp, r.fov.angleUp));
     }
 
-    std::printf("projection mode: untracked views fall back to quads\n");
+    std::printf("projection mode: keeps working while tracking is lost\n");
     g_viewsValid = false;
+    CHECK(Submit(endFrame, screen) == XR_SUCCESS);
+    CHECK(g_receivedTypes.size() == 1 && g_receivedTypes[0] == XR_TYPE_COMPOSITION_LAYER_PROJECTION);
+    std::printf("projection mode: falls back to quads without eye views this session\n");
+    CHECK(destroySession(kSession) == XR_SUCCESS);
     CHECK(Submit(endFrame, screen) == XR_SUCCESS);
     CHECK(g_receivedTypes.size() == 2 && g_receivedTypes[0] == XR_TYPE_COMPOSITION_LAYER_QUAD);
     g_viewsValid = true;
     renderEvent(kMono);
 
     TestWideFrames(layer);
+    TestScreenClamp(layer);
+    TestRecommendedEyeSize(layer, getRecommended);
+    TestImmersive(layer, getCounters);
+    TestImmersiveEyeSwapchains(layer);
     TestEyeSwapchains(layer);
+    TestCurvedScreen(layer, setScreenCurve);
     TestWaitFrame(waitFrame, getStats);
     TestRenderTiming(renderEventAndData, getStats, endFrame, screen);
     TestBlockedTime(getStats, endFrame, waitImage, screen);
@@ -1189,6 +1811,7 @@ int main(int argc, char** argv) {
     TestGpuTimerRing();
     TestD3D11Queries();
     TestFrameBreakdown(layer, getFrameSegments);
+    TestCylinderFallback(request, layer, setScreenCurve, hasCylinderLayers);  // re-creates the instance
     TestRefreshRateFallback(request, layer, waitFrame);  // last: it re-creates the instance without the extension
 
     char status[256];
